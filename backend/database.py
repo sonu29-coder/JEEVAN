@@ -1,10 +1,12 @@
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from redis import Redis
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -34,25 +36,78 @@ elif DATABASE_URL.startswith("sqlite:///./"):
     DATABASE_URL = f"sqlite:///{(PROJECT_ROOT / rel_path).resolve().as_posix()}"
 
 
-engine_options = {"pool_pre_ping": True}
-if DATABASE_URL.startswith("sqlite://"):
-    engine_options["connect_args"] = {"check_same_thread": False}
-    if DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}:
+is_sqlite_url = DATABASE_URL.startswith("sqlite://")
+is_memory_sqlite = DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}
+
+engine_options: dict = {"pool_pre_ping": True}
+if is_sqlite_url:
+    engine_options["connect_args"] = {"check_same_thread": False, "timeout": 10}
+    if is_memory_sqlite:
         engine_options["poolclass"] = StaticPool
+else:
+    engine_options["pool_size"] = int(os.getenv("DB_POOL_SIZE", "10"))
+    engine_options["max_overflow"] = int(os.getenv("DB_MAX_OVERFLOW", "20"))
+    engine_options["pool_recycle"] = int(os.getenv("DB_POOL_RECYCLE_SECONDS", "1800"))
+    engine_options["pool_timeout"] = int(os.getenv("DB_POOL_TIMEOUT_SECONDS", "10"))
 
 engine = create_engine(DATABASE_URL, **engine_options)
+
+
+if is_sqlite_url:
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
+        """Enforce foreign-key integrity, concurrency safety, and WAL durability on SQLite."""
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            if not is_memory_sqlite:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+        except Exception as exc:
+            logger.debug("SQLite pragma notice: %s", exc)
+        finally:
+            cursor.close()
+
+
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 raw_redis_url = os.getenv("REDIS_URL", "").strip()
-if not raw_redis_url or raw_redis_url.lower() in {"none", "disabled", "false"}:
+REDIS_EXPLICITLY_DISABLED = raw_redis_url.lower() in {"none", "disabled", "false"}
+if not raw_redis_url or REDIS_EXPLICITLY_DISABLED:
     raw_redis_url = "redis://localhost:6379/0"
 
 redis_client = Redis.from_url(
     raw_redis_url,
     decode_responses=True,
-    socket_connect_timeout=0.2,
-    socket_timeout=0.2,
+    socket_connect_timeout=0.15,
+    socket_timeout=0.15,
 )
+
+# Lightweight circuit breaker so offline Redis never adds repeated TCP timeouts per request
+_REDIS_CB_LOCK = threading.Lock()
+_REDIS_LAST_CHECK = 0.0
+_REDIS_IS_UP = False
+_REDIS_RETRY_COOLDOWN_SEC = 15.0
+
+
+def redis_available(force: bool = False) -> bool:
+    """Fast health check with 15-second circuit breaker for optional Redis cache/streams."""
+    global _REDIS_LAST_CHECK, _REDIS_IS_UP
+    if REDIS_EXPLICITLY_DISABLED:
+        return False
+    now = time.monotonic()
+    with _REDIS_CB_LOCK:
+        if not force and _REDIS_LAST_CHECK > 0 and (now - _REDIS_LAST_CHECK) < _REDIS_RETRY_COOLDOWN_SEC:
+            return _REDIS_IS_UP
+        try:
+            redis_client.ping()
+            _REDIS_IS_UP = True
+        except Exception:
+            _REDIS_IS_UP = False
+        _REDIS_LAST_CHECK = now
+        return _REDIS_IS_UP
 
 
 class Base(DeclarativeBase):
@@ -60,7 +115,7 @@ class Base(DeclarativeBase):
 
 
 def ensure_column_migrations(target_engine=None):
-    """Safely adds missing columns to existing SQLite / PostgreSQL tables without dropping data."""
+    """Safely adds missing columns and performance indexes to SQLite / PostgreSQL tables without dropping data."""
     from sqlalchemy import inspect, text
     eng = target_engine or engine
     is_sqlite = eng.dialect.name == "sqlite"
@@ -166,7 +221,18 @@ def ensure_column_migrations(target_engine=None):
                     conn.execute(text("ALTER TABLE delivery_records ADD COLUMN proof_of_handover_status VARCHAR(40)"))
                 if "data_source" not in deliv_cols:
                     conn.execute(text("ALTER TABLE delivery_records ADD COLUMN data_source VARCHAR(80)"))
+
+            # Performance & lookup indexes (idempotent across SQLite & PostgreSQL)
+            index_statements = [
+                ("blood_requests", "CREATE INDEX IF NOT EXISTS ix_blood_requests_status ON blood_requests (status)"),
+                ("blood_requests", "CREATE INDEX IF NOT EXISTS ix_blood_requests_urgency ON blood_requests (urgency)"),
+                ("inventory", "CREATE INDEX IF NOT EXISTS ix_inventory_expiry_date ON inventory (expiry_date)"),
+                ("reservations", "CREATE INDEX IF NOT EXISTS ix_reservations_status_expires ON reservations (status, expires_at)"),
+                ("donor_alerts", "CREATE INDEX IF NOT EXISTS ix_donor_alerts_delivery_status ON donor_alerts (delivery_status)"),
+                ("audit_logs", "CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs (created_at)"),
+            ]
+            for tbl, stmt in index_statements:
+                if tbl in tables:
+                    conn.execute(text(stmt))
     except Exception as exc:
         logger.warning("Column migration check notice: %s", exc)
-
-

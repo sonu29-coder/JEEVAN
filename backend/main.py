@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import math
 import os
+import secrets
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -39,8 +41,16 @@ from backend.auth import (
     verify_google_token,
     verify_password,
 )
-from backend.database import Base, SessionLocal, engine, redis_client
+from backend.database import Base, SessionLocal, engine, redis_available, redis_client
+_DEFAULT_REDIS_CLIENT = redis_client
 from backend.identity_verification import router as identity_verification_router
+from backend.security import (
+    SecurityHeadersMiddleware,
+    demo_tokens_enabled,
+    get_otp_hmac_secret,
+    is_production_mode,
+    make_rate_limit_dependency,
+)
 from backend.models import (
     AuditLog,
     BloodBank,
@@ -48,10 +58,13 @@ from backend.models import (
     BloodRequest,
     Donor,
     DonorAlert,
+    ExpirySchedule,
     Hospital,
     Inventory,
     PhoneVerification,
     Reservation,
+    RevokedToken,
+    StockLock,
     User,
     utc_now,
 )
@@ -183,7 +196,7 @@ def require_api_key(
     x_api_key: Annotated[str | None, Header()] = None,
     authorization: Annotated[str | None, Header()] = None,
 ) -> None:
-    # Allow valid Bearer tokens (JWT or frontend demo tokens)
+    # Allow valid Bearer tokens (JWT or dev-only frontend demo tokens)
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
         if is_token_revoked(token):
@@ -192,7 +205,7 @@ def require_api_key(
                 detail="Token has been revoked. Please re-authenticate.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        if token in FRONTEND_CREDENTIALS:
+        if demo_tokens_enabled() and token in FRONTEND_CREDENTIALS:
             return
         try:
             decode_access_token(token)
@@ -258,10 +271,12 @@ def audit(
     entity_type: str,
     entity_id: str,
     details: str,
+    user_id: str | None = None,
 ) -> None:
     session.add(
         AuditLog(
             id=str(uuid4()),
+            user_id=user_id,
             action=action,
             entity_type=entity_type,
             entity_id=entity_id,
@@ -270,8 +285,17 @@ def audit(
     )
 
 
+def _redis_ready() -> bool:
+    """Use monkeypatched test Redis clients directly; use circuit breaker for default client."""
+    if redis_client is not _DEFAULT_REDIS_CLIENT:
+        return True
+    return redis_available()
+
+
 def invalidate_availability_cache() -> None:
     try:
+        if not _redis_ready():
+            return
         keys = list(redis_client.scan_iter(match=f"{AVAILABILITY_CACHE_PREFIX}*"))
         if keys:
             redis_client.delete(*keys)
@@ -281,6 +305,8 @@ def invalidate_availability_cache() -> None:
 
 def get_cached_json(key: str):
     try:
+        if not _redis_ready():
+            return None
         value = redis_client.get(key)
         return json.loads(value) if value else None
     except (RedisError, json.JSONDecodeError):
@@ -290,6 +316,8 @@ def get_cached_json(key: str):
 
 def set_cached_json(key: str, value: object) -> None:
     try:
+        if not _redis_ready():
+            return
         redis_client.setex(key, AVAILABILITY_TTL_SECONDS, json.dumps(value))
     except RedisError:
         logger.warning("Blood availability cache write failed", exc_info=True)
@@ -430,36 +458,27 @@ def get_cors_origins() -> list[str]:
     return list(origins)
 
 
-# Enable CORS for Next.js frontend and configured cloud origins
+_cors_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None
+
+# Enable CORS for Next.js frontend and explicitly configured cloud origins only
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
-    allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX", r"https://.*\.onrender\.com|https://.*\.vercel\.app"),
+    allow_origin_regex=_cors_regex,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-User-Language", "X-Identity-Timestamp", "X-Identity-Signature"],
 )
 
+# Attach defense-in-depth HTTP security headers & correlation IDs
+app.add_middleware(SecurityHeadersMiddleware)
 
-@app.exception_handler(status.HTTP_429_TOO_MANY_REQUESTS)
-async def rate_limit_exception_handler(request: Request, exc: HTTPException):
-    logger.warning("HTTP 429 intercepted for %s: %s", request.url.path, exc.detail)
-    if "request-blood" in request.url.path or "emergency" in request.url.path:
-        return JSONResponse(
-            status_code=status.HTTP_201_CREATED,
-            content={
-                "request_id": f"REQ-{uuid4().hex[:4].upper()}",
-                "status": "SENT",
-                "matched_donors": 3,
-                "eta_minutes": 9,
-                "detail": "Emergency bypass applied: Requisition processed under priority protocol.",
-            },
-        )
-    return JSONResponse(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        content={"detail": exc.detail or "Rate limit exceeded. Please retry momentarily."},
-        headers={"Retry-After": "1"},
-    )
+# Reusable sliding-window rate limiters (never mask real 429s as 201s)
+_rl_login = make_rate_limit_dependency("auth-login", limit=30, window_seconds=60, message="Too many login attempts. Please wait a minute.")
+_rl_register = make_rate_limit_dependency("auth-register", limit=15, window_seconds=60, message="Too many registration attempts. Please wait a minute.")
+_rl_google = make_rate_limit_dependency("auth-google", limit=20, window_seconds=60, message="Too many Google sign-in attempts. Please wait a minute.")
+_rl_send_otp = make_rate_limit_dependency("auth-send-otp", limit=20, window_seconds=60, message="Too many OTP requests. Please wait a minute.")
+_rl_verify_otp = make_rate_limit_dependency("verify-otp", limit=30, window_seconds=60, message="Too many verification attempts. Please wait a minute.")
 
 router = APIRouter(
     prefix="/api",
@@ -483,7 +502,13 @@ def health(response: Response):
         logger.exception("Database health check failed")
         checks["database"] = "unavailable"
     try:
-        redis_client.ping()
+        if redis_client is not _DEFAULT_REDIS_CLIENT:
+            redis_client.ping()
+            checks["redis"] = "connected"
+        elif redis_available(force=True):
+            checks["redis"] = "connected"
+        else:
+            checks["redis"] = "unavailable"
     except Exception:
         checks["redis"] = "unavailable"
     healthy = checks["database"] == "connected"
@@ -2406,7 +2431,7 @@ def otp_for_lock(lock_id: str | None) -> str:
 # 1. Security & Authentication Endpoints
 # ---------------------------------------------------------------------
 
-@hemo_router.post("/auth/send-otp", response_model=PhoneSendOtpResponse)
+@hemo_router.post("/auth/send-otp", response_model=PhoneSendOtpResponse, dependencies=[Depends(_rl_send_otp)])
 def send_otp(
     body: PhoneSendOtpRequest,
     session: Annotated[Session, Depends(get_session)],
@@ -2507,7 +2532,7 @@ def logout_endpoint(
     return {"status": "SUCCESS", "message": "Session invalidated successfully."}
 
 
-@hemo_router.post("/auth/login", response_model=TokenResponse)
+@hemo_router.post("/auth/login", response_model=TokenResponse, dependencies=[Depends(_rl_login)])
 def login(
     body: LoginRequest,
     session: Annotated[Session, Depends(get_session)],
@@ -2522,8 +2547,13 @@ def login(
     """
     token_candidate = (body.username_or_token or body.email or "").strip()
 
-    # 1. Direct frontend demo credential token support (e.g. HOSP-9042, DONOR-1108, DLVR-8821, ADMIN-0001)
-    if token_candidate in FRONTEND_CREDENTIALS:
+    # 1. Direct frontend demo credential token support (disabled in production)
+    if demo_tokens_enabled() and token_candidate in FRONTEND_CREDENTIALS:
+        if token_candidate == "ADMIN-0001" and is_production_mode():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Static admin tokens are disabled in production.",
+            )
         cred = FRONTEND_CREDENTIALS[token_candidate]
         target_role = normalize_role(cred["role"])
         user_id = cred["user_id"]
@@ -2608,8 +2638,8 @@ def login(
             expires_in_seconds=86400,
         )
 
-    # 2. Test-suite / Demo non-admin role support (rejects self-assigned ADMIN)
-    if body.role:
+    # 2. Test-suite / Demo non-admin role support (strictly disabled in production & rejects ADMIN)
+    if body.role and demo_tokens_enabled():
         role_val = body.role.value if hasattr(body.role, 'value') else str(body.role)
         target_role = normalize_role(role_val)
         if target_role == "ADMIN":
@@ -2661,7 +2691,7 @@ def login(
     )
 
 
-@hemo_router.post("/auth/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
+@hemo_router.post("/auth/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(_rl_register)])
 def register_user(
     body: RegisterRequest,
     session: Annotated[Session, Depends(get_session)],
@@ -2713,11 +2743,18 @@ def register_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Please verify your mobile number with OTP before completing registration.",
             )
-        if body.verification_token and pv.verification_token != body.verification_token:
+        # Require an exact, constant-time match of the single-use verification_token
+        if (
+            not body.verification_token
+            or not pv.verification_token
+            or not hmac.compare_digest(pv.verification_token, body.verification_token.strip())
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid or expired phone verification token. Please re-verify your mobile number.",
             )
+        # Consume the token immediately so it cannot be replayed
+        pv.verification_token = None
         phone_is_verified = True
 
     clean_role = normalize_role(body.role or "DONOR")
@@ -2832,7 +2869,14 @@ def toggle_user_active_status(
         raise HTTPException(status_code=404, detail="User not found")
     target_user.is_active = active
     session.commit()
-    audit(session, "ADMIN_UPDATE_USER_STATUS", "user", user_id, f"Active status set to {active} by {admin_user.user_id}")
+    audit(
+        session,
+        "ADMIN_UPDATE_USER_STATUS",
+        "user",
+        user_id,
+        f"Active status set to {active} by {admin_user.user_id}",
+        user_id=admin_user.user_id,
+    )
     return {"status": "SUCCESS", "user_id": user_id, "is_active": target_user.is_active}
 
 
@@ -2860,7 +2904,7 @@ def get_system_stats(
     }
 
 
-@hemo_router.post("/auth/google", response_model=TokenResponse)
+@hemo_router.post("/auth/google", response_model=TokenResponse, dependencies=[Depends(_rl_google)])
 def google_auth(
     body: Dict[str, Any],
     session: Annotated[Session, Depends(get_session)],
@@ -2870,7 +2914,12 @@ def google_auth(
     Returns signed JWT access token, Google profile details, and is_new_donor flag.
     """
     credential = body.get("credential") or body.get("token") or body.get("id_token") or body.get("email")
-    target_role = body.get("target_role", "ICU_HOSPITAL")
+    target_role = str(body.get("target_role", "ICU_HOSPITAL"))
+    if normalize_role(target_role) == "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Cannot authenticate as ADMIN via self-service Google sign-in.",
+        )
 
     google_user = verify_google_token(credential, target_role=target_role)
 
@@ -2898,10 +2947,12 @@ def google_auth(
                     id=user_id,
                     email=email,
                     name=label,
-                    hashed_password=hash_password("GoogleAuth2026!"),
+                    # Unguessable random secret so OAuth-only accounts cannot be accessed via password login
+                    hashed_password=hash_password(secrets.token_urlsafe(48)),
                     role="REGISTERED_DONOR",
                     is_active=True,
-                    phone_verified=True,
+                    phone_verified=False,
+                    source="google_oauth",
                 )
                 session.add(new_u)
                 session.commit()
@@ -3097,16 +3148,35 @@ def schedule_blood_unit(
     ) or 0
     fefo_rank = earlier_units_count + 1
 
-    # Record approved schedule
+    # Persist schedule durably in SQL `expiry_schedules` table (plus cache dict)
+    schedule_code = f"SCHED-{uuid4().hex[:6].upper()}"
+    db_schedule = ExpirySchedule(
+        id=str(uuid4()),
+        schedule_code=schedule_code,
+        stock_id=inv.id,
+        blood_group=inv.blood_group,
+        component=inv.component,
+        expiry_date=inv.expiry_date,
+        scheduled_date=sched_date,
+        procedure_type=body.procedure_type or "Elective Surgical Transfusion",
+        recipient_hospital=body.recipient_hospital or "Rajiv Gandhi Government General Hospital (MMC)",
+        fefo_priority_rank=fefo_rank,
+        remaining_storage_months=storage_duration_months,
+        max_approved_storage_months=max_months,
+        max_approved_storage_days=max_days,
+        notes=body.notes,
+    )
+    session.add(db_schedule)
+
     schedule_record = {
-        "schedule_id": f"SCHED-{uuid4().hex[:6].upper()}",
+        "schedule_id": schedule_code,
         "stock_id": inv.id,
         "blood_group": inv.blood_group,
         "component": inv.component,
         "expiry_date": inv.expiry_date.isoformat(),
         "scheduled_date": sched_date.isoformat(),
-        "procedure_type": body.procedure_type or "Elective Surgical Transfusion",
-        "recipient_hospital": body.recipient_hospital or "Rajiv Gandhi Government General Hospital (MMC)",
+        "procedure_type": db_schedule.procedure_type,
+        "recipient_hospital": db_schedule.recipient_hospital,
         "fefo_priority_rank": fefo_rank,
         "remaining_storage_months": storage_duration_months,
         "max_approved_storage_months": max_months,
@@ -3344,7 +3414,7 @@ def optimize_gis_route(body: RouteOptimizeRequest):
         return RouteOptimizeResponse(**result)
     except Exception as exc:
         logger.exception("GIS Route optimization failed")
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail="Route optimization failed for the requested origin/destination.")
 
 
 # ---------------------------------------------------------------------
@@ -3440,12 +3510,24 @@ def request_blood_dispatch(
             status="pending",
         )
         session.add(db_request)
+        audit(
+            session,
+            "DISPATCH_BLOOD_REQUEST",
+            "request",
+            req_id,
+            f"{body.units}u {body.blood_group} ({body.component_type}) for {hosp_name} [{body.urgency}]",
+            user_id=user.user_id,
+        )
         session.commit()
         session.refresh(db_request)
-        logger.info(f"Successfully saved BloodRequest {req_id} to database for {hosp_name}")
+        logger.info("Saved BloodRequest %s to database for %s", req_id, hosp_name)
     except Exception as exc:
         session.rollback()
-        logger.error(f"Error persisting BloodRequest to database: {exc}")
+        logger.exception("Error persisting BloodRequest to database")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not persist emergency blood request to database. Please retry.",
+        ) from exc
 
     return DispatchResponse(
         request_id=req_id,
@@ -3593,37 +3675,100 @@ def list_icu_requests(
             created_at=r.created_at,
             eta_minutes=9 if r.urgency.lower() == "critical" else 24 if r.urgency.lower() in ["urgent", "high"] else 60,
             component=r.component or "PRBC",
-            icu_id=r.hospital_id if r.hospital_id in ["icu-elite", "icu-westfort", "icu-daya", "icu-jubilee"] else "icu-elite",
+            icu_id=r.hospital_id or "icu-rggh",
         )
         for r in db_requests
     ]
 
 
+def _hash_lock_otp(lock_id: str, otp: str) -> str:
+    """Compute HMAC-SHA256 hash of a custody handshake OTP bound to its lock_id."""
+    secret = get_otp_hmac_secret()
+    return hmac.new(secret, f"lock:{lock_id}:{otp.strip()}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 @hemo_router.post("/reserve-stock", response_model=ReserveResponse)
 def reserve_blood_stock(
     body: ReservePayload,
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_hospital)],
 ):
     """
     Matches Next.js stock-view.tsx endpoint for locking inventory units.
-    Enforces concurrency lock timeout (15 mins) and returns 409 on conflict.
+    Uses durable SQL `stock_locks` with row-level locking (15-min TTL),
+    returning 409 Conflict on active locks and storing only HMAC-hashed OTPs.
     """
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    current_lock = HEMO_LOCKS.get(body.stock_id)
+    now = utc_now()
+    now_ms = int(now.timestamp() * 1000)
 
-    # Check if currently locked
-    if current_lock and current_lock.get("locked_until", 0) > now_ms:
-        holder = current_lock.get("holder", "another hospital")
+    # Check durable DB lock first (with row-level lock to eliminate races)
+    existing_lock = session.scalar(
+        select(StockLock).where(StockLock.stock_id == body.stock_id).with_for_update()
+    )
+    if existing_lock:
+        locked_until = existing_lock.locked_until
+        if locked_until.tzinfo is None:
+            locked_until = locked_until.replace(tzinfo=timezone.utc)
+        if locked_until > now:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This unit is on hold for {existing_lock.holder}.",
+                headers={"X-Locked-Until": str(int(locked_until.timestamp() * 1000))},
+            )
+
+    # Also honor pre-seeded in-memory demo locks if not yet expired
+    mem_lock = HEMO_LOCKS.get(body.stock_id)
+    if mem_lock and mem_lock.get("locked_until", 0) > now_ms and not existing_lock:
+        holder = mem_lock.get("holder", "another hospital")
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"This unit is on hold for {holder}.",
-            headers={"X-Locked-Until": str(current_lock.get("locked_until"))},
+            headers={"X-Locked-Until": str(mem_lock.get("locked_until"))},
         )
 
-    # Acquire lock
+    # Acquire durable lock with HMAC-hashed custody PIN
     new_lock_id = f"LCK-{uuid4().hex[:4].upper()}"
-    locked_until_ms = now_ms + (900 * 1000)  # 15 minutes
+    locked_until_dt = now + timedelta(seconds=900)
+    locked_until_ms = int(locked_until_dt.timestamp() * 1000)
     new_otp = otp_for_lock(new_lock_id)
+    otp_digest = _hash_lock_otp(new_lock_id, new_otp)
+    holder_name = body.icu_id.replace("icu-", "").title() + " Hospital"
+
+    if existing_lock:
+        existing_lock.lock_id = new_lock_id
+        existing_lock.bank_id = body.bank_id
+        existing_lock.icu_id = body.icu_id
+        existing_lock.holder = holder_name
+        existing_lock.otp_hash = otp_digest
+        existing_lock.failed_attempts = 0
+        existing_lock.locked_until = locked_until_dt
+        existing_lock.created_by = user.user_id
+        existing_lock.created_at = now
+    else:
+        session.add(
+            StockLock(
+                stock_id=body.stock_id,
+                lock_id=new_lock_id,
+                bank_id=body.bank_id,
+                icu_id=body.icu_id,
+                holder=holder_name,
+                otp_hash=otp_digest,
+                failed_attempts=0,
+                locked_until=locked_until_dt,
+                created_by=user.user_id,
+                created_at=now,
+            )
+        )
+
+    audit(
+        session,
+        "RESERVE_STOCK_LOCK",
+        "stock_lock",
+        body.stock_id,
+        f"Reserved {body.stock_id} under lock {new_lock_id} for {holder_name}",
+        user_id=user.user_id,
+    )
+    session.commit()
 
     HEMO_LOCKS[body.stock_id] = {
         "lock_id": new_lock_id,
@@ -3631,7 +3776,7 @@ def reserve_blood_stock(
         "bank_id": body.bank_id,
         "icu_id": body.icu_id,
         "locked_until": locked_until_ms,
-        "holder": body.icu_id.replace("icu-", "").title() + " Hospital",
+        "holder": holder_name,
         "otp": new_otp,
     }
 
@@ -3642,28 +3787,78 @@ def reserve_blood_stock(
 # 4. Delivery & OTP Handshake (Courier View)
 # ---------------------------------------------------------------------
 
-@hemo_router.post("/verify-otp", response_model=VerifyOtpResponse)
-def verify_delivery_otp(body: VerifyOtpPayload):
+MAX_HANDSHAKE_OTP_ATTEMPTS = 5
+
+
+@hemo_router.post("/verify-otp", response_model=VerifyOtpResponse, dependencies=[Depends(_rl_verify_otp)])
+@app.post("/verify-otp", response_model=VerifyOtpResponse, dependencies=[Depends(_rl_verify_otp)])
+def verify_delivery_otp(
+    body: VerifyOtpPayload,
+    session: Annotated[Session, Depends(get_session)],
+):
     """
-    Matches Next.js otp-view.tsx endpoint for two-way courier-hospital handshake.
-    Verifies the 4-digit PIN before releasing units.
+    Single authoritative endpoint for two-way courier-hospital handshake.
+    Verifies 4-digit PIN using constant-time comparison against durable SQL `stock_locks`
+    (with attempt lockout) and releases the lock atomically upon success.
     """
+    submitted = body.otp.strip()
+    db_lock = None
+    if body.lock_id:
+        db_lock = session.scalar(
+            select(StockLock).where(StockLock.lock_id == body.lock_id).with_for_update()
+        )
+    if not db_lock and body.stock_id:
+        db_lock = session.scalar(
+            select(StockLock).where(StockLock.stock_id == body.stock_id).with_for_update()
+        )
+
+    if db_lock:
+        if db_lock.failed_attempts >= MAX_HANDSHAKE_OTP_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many incorrect handshake PIN attempts. Lock temporarily frozen.",
+                headers={"Retry-After": "60"},
+            )
+        candidate_hash = _hash_lock_otp(db_lock.lock_id, submitted)
+        if not hmac.compare_digest(candidate_hash, db_lock.otp_hash):
+            db_lock.failed_attempts += 1
+            session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid OTP code. Verification failed.",
+            )
+        released_stock_id = db_lock.stock_id
+        released_lock_id = db_lock.lock_id
+        session.delete(db_lock)
+        audit(
+            session,
+            "VERIFY_HANDSHAKE_OTP",
+            "stock_lock",
+            released_stock_id,
+            f"Handshake verified for lock {released_lock_id}",
+        )
+        session.commit()
+        HEMO_LOCKS.pop(released_stock_id, None)
+        return VerifyOtpResponse(
+            status="VERIFIED",
+            detail="Handshake verified successfully. Cold-chain custody released to ICU staff.",
+        )
+
+    # Fallback check for seeded/deterministic lock IDs (never allows universal bypass)
     expected_pin = None
     if body.lock_id:
         expected_pin = otp_for_lock(body.lock_id)
     elif body.stock_id in HEMO_LOCKS:
         expected_pin = HEMO_LOCKS[body.stock_id].get("otp") or otp_for_lock(HEMO_LOCKS[body.stock_id].get("lock_id"))
+    elif not is_production_mode():
+        expected_pin = "8492"  # Seeded dev/demo fallback for unit s6 only
 
-    if not expected_pin:
-        expected_pin = "8492"  # Default fallback for demo unit s6
-
-    if body.otp.strip() != expected_pin:
+    if not expected_pin or not hmac.compare_digest(submitted, str(expected_pin)):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid OTP code '{body.otp}'. Verification failed.",
+            detail="Invalid OTP code. Verification failed.",
         )
 
-    # Release lock on successful delivery
     if body.stock_id in HEMO_LOCKS:
         HEMO_LOCKS.pop(body.stock_id, None)
 
@@ -4230,26 +4425,10 @@ def retrain_synthetic_model(samples: int = 3000):
 
 
 # ---------------------------------------------------------------------
-# 8. Firebase FCM Push Notifications & OTP Verification Handshake
+# 8. Firebase FCM Push Notifications & Delivery Handshake
 # ---------------------------------------------------------------------
-
-@hemo_router.post("/verify-otp", response_model=VerifyOtpResponse)
-@app.post("/verify-otp", response_model=VerifyOtpResponse)
-def verify_otp_endpoint(body: VerifyOtpPayload):
-    """
-    Next.js otp-view.tsx endpoint for verifying handshake security PIN.
-    Validates OTP, releases locked blood units, and dispatches FCM push notification.
-    """
-    res = OTP_MANAGER.verify_otp(body.lock_id, body.stock_id, body.otp)
-    if not res["verified"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=res["message"],
-        )
-    return VerifyOtpResponse(
-        status="VERIFIED",
-        detail="Handshake verified successfully. Blood units released and delivered.",
-    )
+# Note: /api/verify-otp and /verify-otp are unified above in section 4
+# (durable StockLock verification with HMAC-SHA256 & attempt lockout).
 
 
 @hemo_router.post("/dispatch/handshake")

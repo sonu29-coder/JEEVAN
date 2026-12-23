@@ -6,10 +6,13 @@ JWT Bearer token generation, verification, and compatibility with Next.js fronte
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
+from uuid import uuid4
 
 import bcrypt
 import httpx
@@ -18,11 +21,20 @@ from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.schemas import TokenResponse, UserPayload, UserRole
+from backend.security import (
+    demo_tokens_enabled,
+    get_jwt_secret_key,
+    hash_token,
+    is_production_mode,
+)
 
-# Configuration
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "hemo-grid-ai-super-secret-jwt-signing-key-2026")
+logger = logging.getLogger("jeevan.auth")
+
+# Configuration (JWT_SECRET_KEY kept exported for test compatibility; runtime calls use get_jwt_secret_key())
+JWT_SECRET_KEY = get_jwt_secret_key()
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))  # 24 hours
+_MAX_MEMORY_REVOKED = 10_000
 
 
 def hash_password(password: str) -> str:
@@ -96,30 +108,117 @@ def normalize_role(role: str) -> str:
 
 
 REVOKED_TOKENS: set[str] = set()
+_REVOKED_LOCK = threading.Lock()
+
+
+def _token_expiry_utc(raw_token: str) -> datetime:
+    """Best-effort expiry extraction without trusting signature (for revocation TTL only)."""
+    default_exp = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    try:
+        unverified = jwt.decode(raw_token, options={"verify_signature": False, "verify_exp": False})
+        exp_ts = unverified.get("exp")
+        if isinstance(exp_ts, (int, float)):
+            return datetime.fromtimestamp(float(exp_ts), tz=timezone.utc)
+    except Exception:
+        pass
+    return default_exp
+
+
+def _token_metadata(raw_token: str) -> tuple[Optional[str], Optional[str]]:
+    try:
+        unverified = jwt.decode(raw_token, options={"verify_signature": False, "verify_exp": False})
+        jti = unverified.get("jti")
+        uid = unverified.get("user_id") or unverified.get("sub")
+        return (str(jti) if jti else None, str(uid) if uid else None)
+    except Exception:
+        return (None, None)
 
 
 def revoke_token(token: str) -> None:
-    """Revoke an active token upon logout."""
+    """
+    Revoke an active token upon logout using its SHA-256 hash.
+    Persists to Redis (if available) AND SQL `revoked_tokens` table so revocations
+    survive server restarts and work reliably without Redis.
+    """
     clean_token = token.strip()
-    REVOKED_TOKENS.add(clean_token)
+    if not clean_token:
+        return
+    token_digest = hash_token(clean_token)
+    expires_at = _token_expiry_utc(clean_token)
+    jti, user_id = _token_metadata(clean_token)
+    ttl_seconds = max(60, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+
+    with _REVOKED_LOCK:
+        if len(REVOKED_TOKENS) >= _MAX_MEMORY_REVOKED:
+            REVOKED_TOKENS.clear()
+        REVOKED_TOKENS.add(token_digest)
+
+    # 1. Distributed Redis cache
     try:
-        from backend.database import redis_client
-        redis_client.setex(f"jeevan:revoked:{clean_token}", 86400, "1")
+        from backend.database import redis_available, redis_client
+        if redis_available():
+            redis_client.setex(f"jeevan:revoked:{token_digest}", ttl_seconds, "1")
     except Exception:
         pass
 
+    # 2. Durable SQL persistence (SQLite / PostgreSQL)
+    try:
+        from sqlalchemy import delete
+        from backend.database import SessionLocal
+        from backend.models import RevokedToken
+
+        now = datetime.now(timezone.utc)
+        with SessionLocal() as db:
+            db.execute(delete(RevokedToken).where(RevokedToken.expires_at < now))
+            if db.get(RevokedToken, token_digest) is None:
+                db.add(
+                    RevokedToken(
+                        token_hash=token_digest,
+                        jti=jti,
+                        user_id=user_id,
+                        revoked_at=now,
+                        expires_at=expires_at,
+                    )
+                )
+            db.commit()
+    except Exception as exc:
+        logger.warning("Could not persist token revocation to database: %s", exc)
+
 
 def is_token_revoked(token: str) -> bool:
-    """Check if a token has been revoked."""
+    """Check if a token hash has been revoked (memory -> Redis -> SQL DB)."""
     clean_token = token.strip()
-    if clean_token in REVOKED_TOKENS:
-        return True
-    try:
-        from backend.database import redis_client
-        val = redis_client.get(f"jeevan:revoked:{clean_token}")
-        return bool(val)
-    except Exception:
+    if not clean_token:
         return False
+    token_digest = hash_token(clean_token)
+
+    with _REVOKED_LOCK:
+        if token_digest in REVOKED_TOKENS:
+            return True
+
+    try:
+        from backend.database import redis_available, redis_client
+        if redis_available() and redis_client.get(f"jeevan:revoked:{token_digest}"):
+            with _REVOKED_LOCK:
+                REVOKED_TOKENS.add(token_digest)
+            return True
+    except Exception:
+        pass
+
+    try:
+        from backend.database import SessionLocal
+        from backend.models import RevokedToken
+
+        with SessionLocal() as db:
+            row = db.get(RevokedToken, token_digest)
+            if row is not None:
+                with _REVOKED_LOCK:
+                    REVOKED_TOKENS.add(token_digest)
+                return True
+    except Exception:
+        pass
+
+    return False
 
 
 def create_access_token(
@@ -129,24 +228,26 @@ def create_access_token(
     badge: Optional[str] = None,
     expires_delta: Optional[timedelta] = None,
 ) -> str:
-    """Generate a signed JWT Bearer access token."""
-    expire = datetime.now(timezone.utc) + (
+    """Generate a signed JWT Bearer access token with a unique jti."""
+    now = datetime.now(timezone.utc)
+    expire = now + (
         expires_delta if expires_delta else timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     payload = {
         "sub": user_id,
         "user_id": user_id,
+        "jti": uuid4().hex,
         "role": normalize_role(role),
         "label": label or user_id,
         "badge": badge or f"Verified {role}",
         "exp": int(expire.timestamp()),
-        "iat": int(datetime.now(timezone.utc).timestamp()),
+        "iat": int(now.timestamp()),
     }
-    return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+    return jwt.encode(payload, get_jwt_secret_key(), algorithm=JWT_ALGORITHM)
 
 
 def decode_access_token(token: str) -> Dict[str, Any]:
-    """Decode and validate a JWT access token."""
+    """Decode and strictly validate a JWT access token."""
     if is_token_revoked(token):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -154,7 +255,12 @@ def decode_access_token(token: str) -> Dict[str, Any]:
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(
+            token,
+            get_jwt_secret_key(),
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["exp", "sub", "role"]},
+        )
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(
@@ -165,7 +271,7 @@ def decode_access_token(token: str) -> Dict[str, Any]:
     except jwt.InvalidTokenError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Bearer token signature.",
+            detail="Invalid Bearer token signature or claims.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -207,8 +313,8 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 1. Check if token is a direct frontend demo credential token
-    if token in FRONTEND_CREDENTIALS:
+    # 1. Check if token is a direct frontend demo credential token (disabled in production)
+    if demo_tokens_enabled() and token in FRONTEND_CREDENTIALS:
         cred = FRONTEND_CREDENTIALS[token]
         return UserPayload(
             user_id=cred["user_id"],
@@ -221,15 +327,15 @@ def get_current_user(
         payload = decode_access_token(token)
         return UserPayload(
             user_id=payload.get("user_id") or payload.get("sub", "unknown"),
-            role=payload.get("role", "ICU_HOSPITAL"),
+            role=normalize_role(payload.get("role", "REGISTERED_DONOR")),
             label=payload.get("label"),
             exp=payload.get("exp"),
         )
     except HTTPException:
-        # If token is not a valid JWT and not recognized demo token
+        # Never echo raw invalid tokens in error messages
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Unauthorized: token '{token}' is invalid or expired.",
+            detail="Unauthorized: Bearer token is invalid, revoked, or expired.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -306,7 +412,21 @@ def verify_google_token(credential: str, target_role: str = "ICU_HOSPITAL") -> D
             if id_resp.status_code == 200:
                 data = id_resp.json()
                 iss = data.get("iss", "")
+                aud = data.get("aud", "")
+                configured_cid = os.getenv("GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID).strip()
                 if iss in ("accounts.google.com", "https://accounts.google.com"):
+                    # Enforce audience match to prevent cross-app Google ID token substitution
+                    if is_production_mode() or configured_cid:
+                        if aud and configured_cid and aud != configured_cid:
+                            raise HTTPException(
+                                status_code=status.HTTP_401_UNAUTHORIZED,
+                                detail="Google token audience does not match this application.",
+                            )
+                        if is_production_mode() and not aud:
+                            raise HTTPException(
+                                status_code=status.HTTP_401_UNAUTHORIZED,
+                                detail="Google token missing audience claim.",
+                            )
                     google_verified_data = data
             elif clean_token.startswith("ya29.") or "Bearer " in clean_token:
                 # B. Attempt verifying as OAuth2 Bearer Access Token via Google userinfo
@@ -317,6 +437,8 @@ def verify_google_token(credential: str, target_role: str = "ICU_HOSPITAL") -> D
                 )
                 if ui_resp.status_code == 200:
                     google_verified_data = ui_resp.json()
+    except HTTPException:
+        raise
     except Exception:
         pass
 
@@ -325,7 +447,8 @@ def verify_google_token(credential: str, target_role: str = "ICU_HOSPITAL") -> D
         name = google_verified_data.get("name", email.split("@")[0].title() if email else "Google Donor")
         picture = google_verified_data.get("picture", "https://lh3.googleusercontent.com/a/default-user=s96-c")
         sub = google_verified_data.get("sub", email)
-        email_verified = google_verified_data.get("email_verified", True)
+        # Fail closed: require explicit email_verified=true
+        email_verified = google_verified_data.get("email_verified", False)
 
         if str(email_verified).lower() not in ("true", "1"):
             raise HTTPException(

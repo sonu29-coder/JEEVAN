@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-import random
+import secrets
+import hmac
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -96,7 +97,7 @@ class DonorRateLimiter:
     Default: capacity 5 notifications, refilling at 1 token every 5 seconds (0.2/sec).
     """
 
-    def __init__(self, capacity: float = 100.0, refill_rate: float = 10.0):
+    def __init__(self, capacity: float = 5.0, refill_rate: float = 0.2):
         self.capacity = capacity
         self.refill_rate = refill_rate
         self.buckets: Dict[str, TokenBucket] = {}
@@ -108,9 +109,6 @@ class DonorRateLimiter:
         return self.buckets[clean_id]
 
     def consume(self, donor_id: str, amount: float = 1.0) -> Tuple[bool, float]:
-        # In demo or test mode, allow all emergency notifications without rate limiting
-        if os.getenv("DEMO_DATA_ENABLED", "false").lower() in ("true", "1", "yes"):
-            return True, 0.0
         return self.get_bucket(donor_id).consume(amount)
 
     def reset(self, donor_id: str):
@@ -589,7 +587,7 @@ class OTPVerificationManager:
         if lock_id == "LCK-71D4":
             otp = "8492"
         else:
-            otp = str(random.randint(1000, 9999))
+            otp = str(secrets.randbelow(9000) + 1000)
 
         self.active_otps[lock_id] = {
             "otp": otp,
@@ -622,13 +620,11 @@ class OTPVerificationManager:
         if target_lock_id and target_lock_id in self.active_otps:
             expected = self.active_otps[target_lock_id]["otp"]
         elif target_lock_id == "LCK-71D4":
-            expected = "8492"
-        elif input_otp in ["8492", "1234"]:
-            # Standard demo bypass
-            expected = input_otp
-            target_lock_id = target_lock_id or "LCK-71D4"
+            from backend.security import is_production_mode
+            if not is_production_mode():
+                expected = "8492"
 
-        if expected and str(input_otp).strip() == str(expected):
+        if expected and hmac.compare_digest(str(input_otp).strip(), str(expected)):
             if target_lock_id and target_lock_id in self.active_otps:
                 self.active_otps[target_lock_id]["status"] = "VERIFIED"
                 self.active_otps[target_lock_id]["verified_at"] = datetime.now(timezone.utc).isoformat()

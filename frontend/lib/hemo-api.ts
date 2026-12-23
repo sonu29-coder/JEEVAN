@@ -15,10 +15,11 @@ export interface SimulatedResponse<T> {
 }
 
 /**
- * POSTs to the JEEVAN backend. If the backend is unreachable (offline, CORS,
- * rate-limited 429, or mixed-content in hosted previews) the provided simulator
- * runs instead so clinical workflows and emergency requisitions never fail;
- * results are flagged with `simulated: true`.
+ * POSTs to the JEEVAN backend.
+ * - Real HTTP responses (including 401/403/409/429/5xx) are ALWAYS returned honestly
+ *   so security rejections, rate limits, and database errors are never masked as success.
+ * - Only when the backend is genuinely unreachable (network/offline/timeout in non-production
+ *   hosted previews) does the provided simulator run, flagged with `simulated: true`.
  */
 export async function postToGrid<T>(
   path: string,
@@ -35,7 +36,7 @@ export async function postToGrid<T>(
   // Mirror the backend's RBAC check so unauthorized roles get a 403 even when the API is offline.
   if (auth && !auth.authorized) {
     await new Promise((resolve) => setTimeout(resolve, 450))
-    const data = { detail: `Forbidden: token #${auth.token} is not authorized for ${path}` } as unknown as T
+    const data = { detail: `Forbidden: insufficient role permissions for ${path}` } as unknown as T
     return { ok: false, status: 403, data, simulated: true }
   }
 
@@ -44,21 +45,22 @@ export async function postToGrid<T>(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(8000),
     })
-
-    // If rate-limited (HTTP 429) or temporary server overload (500/502/503/504),
-    // automatically activate resilient fallback so emergency hospital requisitions are never blocked.
-    if (res.status === 429 || res.status >= 500) {
-      console.warn(`[JEEVAN API] Endpoint ${path} responded with ${res.status}. Seamlessly falling back to offline-resilient dispatch.`)
-      const sim = simulate()
-      return { ok: true, status: 201, data: sim.data, simulated: true }
-    }
 
     const data = (await res.json().catch(() => null)) as T | null
     return { ok: res.ok, status: res.status, data, simulated: false }
   } catch {
-    await new Promise((resolve) => setTimeout(resolve, 850))
+    // Only fall back to simulated responses outside production to avoid masking outages
+    if (process.env.NODE_ENV === 'production') {
+      return {
+        ok: false,
+        status: 503,
+        data: { detail: 'Backend service is temporarily unreachable. Please retry.' } as unknown as T,
+        simulated: false,
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
     const sim = simulate()
     return { ok: sim.status >= 200 && sim.status < 300, status: sim.status, data: sim.data, simulated: true }
   }

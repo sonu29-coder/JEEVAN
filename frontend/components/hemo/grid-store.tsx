@@ -234,11 +234,19 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
   const [stock, setStock] = useState<StockItem[]>(() => seedStock(1740000000000))
   const [emergencies, setEmergencies] = useState<Emergency[]>(SEED_EMERGENCIES)
 
-  // Hydrate live stock and emergency requests from PostgreSQL backend
+  // Hydrate live stock and emergency requests from backend using active authenticated token
   useEffect(() => {
+    const saved = loadSavedAuth()
+    const activeToken =
+      currentUser?.token ||
+      currentUser?.access_token ||
+      saved?.user?.token ||
+      saved?.user?.access_token
+    if (!activeToken) return
+
     fetch('/api/inventory', {
-      headers: { Authorization: 'Bearer HOSP-9042' },
-      signal: AbortSignal.timeout(3000),
+      headers: { Authorization: `Bearer ${activeToken}` },
+      signal: AbortSignal.timeout(4000),
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((items) => {
@@ -275,7 +283,7 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
       .catch(() => {})
 
     refreshEmergencies()
-  }, [])
+  }, [isAuthenticated, currentUser?.token, currentUser?.access_token])
 
   const [responses, setResponses] = useState<Record<string, Response>>({})
   const [toast, setToast] = useState<Toast | null>(null)
@@ -390,8 +398,10 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
         currentUser?.token ||
         currentUser?.access_token ||
         saved?.user?.token ||
-        saved?.user?.access_token ||
-        'HOSP-9042'
+        saved?.user?.access_token
+      if (!token) return
+      const activeRole = currentUser?.role || saved?.session
+      if (activeRole && activeRole !== 'ICU_HOSPITAL' && activeRole !== 'ADMIN') return
       const res = await fetch('/api/requests/icu-view', {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(3500),

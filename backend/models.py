@@ -299,3 +299,52 @@ class DeliveryRecord(Base):
     destination_facility_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     data_source: Mapped[str | None] = mapped_column(String(80), default="SYNTHETIC_CHENNAI_DEMO", nullable=True)
 
+
+class RevokedToken(Base):
+    """Durable token revocation registry storing SHA-256 hashes (never raw JWTs)."""
+    __tablename__ = "revoked_tokens"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    jti: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(80), index=True, nullable=True)
+    revoked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
+class StockLock(Base):
+    """Durable, concurrency-safe blood unit reservation lock (replaces ephemeral HEMO_LOCKS)."""
+    __tablename__ = "stock_locks"
+
+    stock_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    lock_id: Mapped[str] = mapped_column(String(40), unique=True, index=True, nullable=False)
+    bank_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    icu_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    holder: Mapped[str] = mapped_column(String(240), nullable=False)
+    otp_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class ExpirySchedule(Base):
+    """Durable FEFO blood unit schedule record (replaces ephemeral EXPIRY_SCHEDULES)."""
+    __tablename__ = "expiry_schedules"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    schedule_code: Mapped[str] = mapped_column(String(40), unique=True, index=True, nullable=False)
+    stock_id: Mapped[str] = mapped_column(String(40), index=True, nullable=False)
+    blood_group: Mapped[str] = mapped_column(String(20), nullable=False)
+    component: Mapped[str] = mapped_column(String(40), nullable=False)
+    expiry_date: Mapped[date] = mapped_column(Date, nullable=False)
+    scheduled_date: Mapped[date] = mapped_column(Date, nullable=False)
+    procedure_type: Mapped[str] = mapped_column(String(160), nullable=False)
+    recipient_hospital: Mapped[str] = mapped_column(String(240), nullable=False)
+    fefo_priority_rank: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    remaining_storage_months: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_approved_storage_months: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_approved_storage_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+

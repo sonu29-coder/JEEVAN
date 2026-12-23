@@ -53,11 +53,8 @@ def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def hash_otp(phone_number: str, otp: str) -> str:
     """Computes HMAC-SHA256 hash of the normalized phone number and OTP code."""
-    secret = (
-        os.getenv("JWT_SECRET_KEY")
-        or os.getenv("JEEVAN_API_KEY")
-        or "jeevan-secure-otp-secret-2026"
-    ).encode()
+    from backend.security import get_otp_hmac_secret
+    secret = get_otp_hmac_secret()
     msg = f"{phone_number}:{otp.strip()}".encode()
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
@@ -96,23 +93,22 @@ def send_donor_phone_otp(
 
     if record:
         last_sent = ensure_utc(record.last_otp_sent_at)
-        # Check resend cooldown - bypass in demo mode to prevent 429 lockouts
-        is_demo = os.getenv("DEMO_DATA_ENABLED", "false").lower() in ("true", "1", "yes") or os.getenv("SMS_PROVIDER", "").lower() == "test"
-        cooldown = 1 if is_demo else OTP_RESEND_COOLDOWN_SECONDS
-        if last_sent and (now - last_sent).total_seconds() < cooldown:
-            remaining = int(cooldown - (now - last_sent).total_seconds())
+        # Strictly enforce 60-second resend cooldown (anti-SMS bombing & brute-force protection)
+        if last_sent and (now - last_sent).total_seconds() < OTP_RESEND_COOLDOWN_SECONDS:
+            remaining = max(1, int(OTP_RESEND_COOLDOWN_SECONDS - (now - last_sent).total_seconds()))
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Please wait {remaining} seconds before requesting another code.",
+                headers={"Retry-After": str(remaining)},
             )
 
-        # Check hourly rate limit - relaxed in demo mode
-        max_hourly = 1000 if is_demo else MAX_SENDS_PER_HOUR
+        # Strictly enforce hourly rate limit
         if last_sent and (now - last_sent).total_seconds() < 3600:
-            if record.send_count_hour >= max_hourly:
+            if record.send_count_hour >= MAX_SENDS_PER_HOUR:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="Too many attempts. Please try again later.",
+                    headers={"Retry-After": "300"},
                 )
             record.send_count_hour += 1
         else:
@@ -149,7 +145,9 @@ def send_donor_phone_otp(
         otp=raw_otp,
     )
 
-    is_demo = (
+    from backend.security import is_production_mode
+    in_prod = is_production_mode()
+    is_demo = (not in_prod) and (
         os.getenv("IDENTITY_PROVIDER_MODE", "demo").strip().lower() == "demo"
         or os.getenv("FAST2SMS_DEMO_FALLBACK", "true").strip().lower() in ("true", "1", "yes")
         or sms_provider.name in ("test", "mock")
@@ -205,8 +203,17 @@ def send_donor_phone_otp(
     else:
         message_text = f"Real SMS verification code sent to {format_indian_phone_display(normalized_phone)}"
 
-    # In demo/test mode or when gateway failed in demo mode, provide demo_otp so verification works
-    demo_otp = raw_otp if (gateway_failed or sms_provider.name in ("test", "mock") or os.getenv("IDENTITY_PROVIDER_MODE", "demo").lower() == "demo") else None
+    # NEVER return demo_otp in production or real SMS provider mode
+    if in_prod:
+        demo_otp = None
+        if gateway_failed:
+            message_text = "Failed to deliver verification code. Please try again later."
+    else:
+        demo_otp = raw_otp if (
+            gateway_failed
+            or sms_provider.name in ("test", "mock")
+            or os.getenv("IDENTITY_PROVIDER_MODE", "demo").lower() == "demo"
+        ) else None
 
     return {
         "success": True,

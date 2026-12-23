@@ -287,6 +287,8 @@ export const VERIFIED_DEMO_ACCOUNTS = [
 ]
 
 function findVerifiedDemoAccount(cleanId: string, password?: string) {
+  // Never permit client-side offline credential fallbacks in production builds
+  if (process.env.NODE_ENV === 'production') return undefined
   const normId = cleanId.toLowerCase()
   return VERIFIED_DEMO_ACCOUNTS.find(
     (acc) =>
@@ -504,53 +506,22 @@ export async function loginWithGoogle(
       }
     } else {
       const err = await res.json().catch(() => ({}))
-      if (portal === 'donor' || portal === 'new_donor') {
-        return {
-          success: false,
-          message: err.detail || 'Google authentication failed: Genuine Google verification required for donor access.',
-          role: expectedAuthRole,
-          user: null,
-          token: '',
-        }
-      }
-    }
-  } catch {
-    if (portal === 'donor' || portal === 'new_donor') {
       return {
         success: false,
-        message: 'Could not connect to Google authentication service. Please check your connection and try again.',
+        message: err.detail || 'Google authentication failed: Genuine Google verification required.',
         role: expectedAuthRole,
         user: null,
         token: '',
       }
     }
-  }
-
-  // Non-donor demo fallback for local environments
-  const lowerEmail = defaultEmail.toLowerCase()
-  const resolvedRole: AuthRole =
-    lowerEmail.includes('driver') || lowerEmail.includes('rider') || lowerEmail.includes('arun')
-      ? 'DELIVERY_PARTNER'
-      : 'ICU_HOSPITAL'
-
-  const resolvedPortal: Portal = resolvedRole === 'DELIVERY_PARTNER' ? 'driver' : 'hospital'
-
-  const userMeta = {
-    name: defaultEmail.split('@')[0].replace('.', ' ').toUpperCase(),
-    email: defaultEmail,
-    role: resolvedRole,
-    allowed_roles: resolvedRole,
-    badge: `${resolvedPortal === 'hospital' ? 'Hospital ICU' : 'Medical Logistics'}`,
-    portal: resolvedPortal,
-  }
-  saveAuthSession(resolvedRole, resolvedPortal, userMeta)
-
-  return {
-    success: true,
-    message: `Signed in with Google as ${defaultEmail}!`,
-    role: resolvedRole,
-    user: userMeta,
-    token: CREDENTIALS[resolvedRole]?.token || 'AUTH-TOKEN',
+  } catch {
+    return {
+      success: false,
+      message: 'Could not connect to Google authentication service. Please check your connection and try again.',
+      role: expectedAuthRole,
+      user: null,
+      token: '',
+    }
   }
 }
 
