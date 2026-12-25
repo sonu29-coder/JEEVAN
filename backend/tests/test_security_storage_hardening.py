@@ -341,6 +341,7 @@ def test_durable_stock_lock_otp_hash_conflict_and_lockout(client):
 
 def test_durable_expiry_schedule_persistence(client):
     sched_date = (date.today() + timedelta(days=5)).isoformat()
+    hosp_token = auth.create_access_token("usr-sec-hosp", "ICU_HOSPITAL")
     res = client.post(
         "/api/expiry/schedule",
         json={
@@ -349,12 +350,23 @@ def test_durable_expiry_schedule_persistence(client):
             "procedure_type": "CABG Pre-Op",
             "recipient_hospital": "Apollo Hospital, Greams Road",
         },
+        headers={"Authorization": f"Bearer {hosp_token}"},
     )
     assert res.status_code == 200
     with SessionLocal() as db:
         rows = db.query(ExpirySchedule).filter_by(stock_id="inv-test-01").all()
         assert len(rows) == 1
         assert rows[0].recipient_hospital == "Apollo Hospital, Greams Road"
+
+
+def test_previously_public_endpoints_now_require_auth(client):
+    assert client.get("/api/gis/spatial/donors-within-radius?lat=13.08&lng=80.27").status_code == 401
+    assert client.get("/api/fcm/notifications").status_code == 401
+    assert client.post("/api/fcm/send", json={"title": "x", "body": "y"}).status_code == 401
+    assert client.post("/api/ml/train-synthetic-model").status_code == 401
+    assert client.post("/api/expiry/schedule", json={"stock_id": "inv-test-01", "scheduled_date": date.today().isoformat()}).status_code == 401
+    assert client.post("/api/emergency/dispatch-ncc-coordinator", json={"hospital_name": "Test"}).status_code == 401
+    assert client.post("/api/dispatch/handshake", json={"dispatch_id": "d", "courier_id": "c", "pickup_otp": "1", "delivery_otp": "2", "cold_chain_temp": 4.0}).status_code == 401
 
 
 def test_sqlite_foreign_keys_enabled():

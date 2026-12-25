@@ -414,6 +414,8 @@ class RoadGraph:
                 tentative_g = g + weight
 
                 if tentative_g < g_scores.get(v, float("inf")):
+                    if v not in self.nodes:
+                        continue
                     g_scores[v] = tentative_g
                     prev_node[v] = u
                     f_score = tentative_g + heuristic(v)
@@ -501,25 +503,64 @@ def load_graphml_with_osmnx(graphml_path: Path | str = GRAPHML_PATH) -> RoadGrap
             travel_time=travel_time,
         )
 
-    
-    # New Chennai Hospital Connections
-    g.add_edge("junc-central", "icu-rggh", distance_km=0.6, base_speed_kmh=30.0, traffic_factor=1.0, signals_count=0, road_name="MMC Emergency Access")
-    g.add_edge("junc-gemini", "icu-apollo", distance_km=0.8, base_speed_kmh=35.0, traffic_factor=1.1, signals_count=1, road_name="Greams Road")
-    g.add_edge("junc-central", "icu-stanley", distance_km=3.5, base_speed_kmh=35.0, traffic_factor=1.2, signals_count=2, road_name="Old Jail Road")
-    g.add_edge("junc-kilpauk", "icu-kmc", distance_km=0.4, base_speed_kmh=30.0, traffic_factor=1.0, signals_count=0, road_name="Kilpauk Medical Access")
-    g.add_edge("junc-kathipara", "icu-miot", distance_km=2.2, base_speed_kmh=45.0, traffic_factor=1.1, signals_count=1, road_name="Mount Poonamallee Road")
-    g.add_edge("junc-porur", "icu-srmc", distance_km=1.5, base_speed_kmh=40.0, traffic_factor=1.1, signals_count=1, road_name="Porur Highway")
-    g.add_edge("junc-gemini", "icu-kauvery", distance_km=2.4, base_speed_kmh=35.0, traffic_factor=1.2, signals_count=2, road_name="TTK Road")
-    g.add_edge("junc-madhya-kailash", "icu-fortis", distance_km=1.2, base_speed_kmh=35.0, traffic_factor=1.0, signals_count=1, road_name="Gandhi Nagar 1st Main")
-    g.add_edge("junc-koyambedu", "icu-sims", distance_km=2.6, base_speed_kmh=40.0, traffic_factor=1.2, signals_count=2, road_name="Jawaharlal Nehru Salai")
-    g.add_edge("junc-anna-arch", "icu-billroth", distance_km=1.1, base_speed_kmh=35.0, traffic_factor=1.0, signals_count=1, road_name="Shenoy Nagar Main Rd")
-    g.add_edge("junc-gemini", "icu-grh", distance_km=1.6, base_speed_kmh=35.0, traffic_factor=1.1, signals_count=1, road_name="Royapettah High Rd")
-    g.add_edge("junc-koyambedu", "icu-vijaya", distance_km=2.8, base_speed_kmh=40.0, traffic_factor=1.2, signals_count=2, road_name="NSK Salai")
-    g.add_edge("junc-kilpauk", "icu-mehta", distance_km=1.2, base_speed_kmh=35.0, traffic_factor=1.0, signals_count=1, road_name="McNichols Road")
-    g.add_edge("junc-anna-arch", "icu-mgm", distance_km=1.8, base_speed_kmh=35.0, traffic_factor=1.1, signals_count=1, road_name="Nelson Manickam Road")
-    g.add_edge("junc-madhya-kailash", "icu-gleneagles", distance_km=9.8, base_speed_kmh=50.0, traffic_factor=1.2, signals_count=3, road_name="Rajiv Gandhi Salai OMR")
+    # Register Chennai hospital hub nodes before adding hospital edges
+    _register_chennai_hospital_nodes(g)
+    _connect_chennai_hospital_edges(g)
 
     return g
+
+
+def _register_chennai_hospital_nodes(g: RoadGraph) -> None:
+    """Register Chennai hospital hub nodes if not already present in the graph."""
+    chennai_nodes = [
+        ("icu-rggh", "Rajiv Gandhi Government General Hospital (MMC)", 13.0827, 80.2785, "icu"),
+        ("icu-apollo", "Apollo Hospital, Greams Road", 13.0558, 80.2514, "icu"),
+        ("icu-stanley", "Government Stanley Medical College Hospital", 13.1075, 80.2872, "icu"),
+        ("icu-kmc", "Government Kilpauk Medical College Hospital", 13.0784, 80.2415, "icu"),
+        ("icu-miot", "MIOT International Hospital", 13.0189, 80.1793, "icu"),
+        ("icu-srmc", "Sri Ramachandra Medical Centre", 13.0382, 80.1428, "icu"),
+        ("icu-kauvery", "Kauvery Hospital, Alwarpet", 13.0336, 80.2520, "icu"),
+        ("icu-fortis", "Fortis Malar Hospital, Adyar", 13.0063, 80.2565, "icu"),
+        ("icu-sims", "SIMS Hospital, Vadapalani", 13.0515, 80.2120, "icu"),
+        ("icu-billroth", "Billroth Hospital, Shenoy Nagar", 13.0772, 80.2248, "icu"),
+        ("icu-grh", "Government Royapettah Hospital", 13.0554, 80.2642, "icu"),
+        ("icu-vijaya", "Vijaya Hospital, Vadapalani", 13.0505, 80.2105, "icu"),
+        ("icu-mehta", "Dr. Mehta's Multispecialty Hospital", 13.0715, 80.2390, "icu"),
+        ("icu-mgm", "MGM Healthcare, Aminjikarai", 13.0712, 80.2215, "icu"),
+        ("icu-gleneagles", "Gleneagles Global Health City", 12.9063, 80.2014, "icu"),
+        # Legacy compatibility nodes
+        ("icu-elite", "Rajiv Gandhi Govt General Hospital [MMC]", 13.0827, 80.2785, "icu"),
+        ("icu-westfort", "Anna Nagar Multispecialty Hospital", 13.0850, 80.2101, "icu"),
+        ("icu-daya", "Porur Surgical Institute", 13.0382, 80.1565, "icu"),
+        ("icu-jubilee", "Apollo-Greams Corridor Care", 13.0610, 80.2510, "icu"),
+    ]
+    for nid, name, lat, lng, ntype in chennai_nodes:
+        if nid not in g.nodes:
+            g.add_node(Node(nid, name, lat, lng, ntype))
+
+
+def _connect_chennai_hospital_edges(g: RoadGraph) -> None:
+    """Connect registered Chennai hospital nodes to nearest arterial junctions."""
+    edges = [
+        ("junc-central", "icu-rggh", 0.6, 30.0, 1.0, 0, "MMC Emergency Access"),
+        ("junc-gemini", "icu-apollo", 0.8, 35.0, 1.1, 1, "Greams Road"),
+        ("junc-central", "icu-stanley", 3.5, 35.0, 1.2, 2, "Old Jail Road"),
+        ("junc-kilpauk", "icu-kmc", 0.4, 30.0, 1.0, 0, "Kilpauk Medical Access"),
+        ("junc-kathipara", "icu-miot", 2.2, 45.0, 1.1, 1, "Mount Poonamallee Road"),
+        ("junc-porur", "icu-srmc", 1.5, 40.0, 1.1, 1, "Porur Highway"),
+        ("junc-gemini", "icu-kauvery", 2.4, 35.0, 1.2, 2, "TTK Road"),
+        ("junc-madhya-kailash", "icu-fortis", 1.2, 35.0, 1.0, 1, "Gandhi Nagar 1st Main"),
+        ("junc-koyambedu", "icu-sims", 2.6, 40.0, 1.2, 2, "Jawaharlal Nehru Salai"),
+        ("junc-anna-arch", "icu-billroth", 1.1, 35.0, 1.0, 1, "Shenoy Nagar Main Rd"),
+        ("junc-gemini", "icu-grh", 1.6, 35.0, 1.1, 1, "Royapettah High Rd"),
+        ("junc-koyambedu", "icu-vijaya", 2.8, 40.0, 1.2, 2, "NSK Salai"),
+        ("junc-kilpauk", "icu-mehta", 1.2, 35.0, 1.0, 1, "McNichols Road"),
+        ("junc-anna-arch", "icu-mgm", 1.8, 35.0, 1.1, 1, "Nelson Manickam Road"),
+        ("junc-madhya-kailash", "icu-gleneagles", 9.8, 50.0, 1.2, 3, "Rajiv Gandhi Salai OMR"),
+    ]
+    for u, v, dist, speed, tf, sigs, road in edges:
+        if u in g.nodes and v in g.nodes:
+            g.add_edge(u, v, distance_km=dist, base_speed_kmh=speed, traffic_factor=tf, signals_count=sigs, road_name=road)
 
 
 def build_default_chennai_graph(graphml_path: Optional[Path | str] = None) -> RoadGraph:

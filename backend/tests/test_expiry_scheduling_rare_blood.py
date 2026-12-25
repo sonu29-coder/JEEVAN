@@ -139,6 +139,7 @@ def test_scheduling_algorithm_valid_schedule(test_setup):
             "procedure_type": "Elective Trauma Surgery",
             "recipient_hospital": "Kilpauk MCH",
         },
+        headers={"Authorization": "Bearer HOSP-9042"},
     )
     assert res.status_code == 200
     data = res.json()
@@ -163,6 +164,7 @@ def test_scheduling_algorithm_rejects_exceeding_expiry(test_setup):
             "scheduled_date": invalid_date,
             "procedure_type": "Delayed Surgery",
         },
+        headers={"Authorization": "Bearer HOSP-9042"},
     )
     assert res.status_code == 400
     detail = res.json()["detail"]

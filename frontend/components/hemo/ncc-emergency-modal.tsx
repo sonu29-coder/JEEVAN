@@ -20,11 +20,12 @@ import {
   X,
 } from 'lucide-react'
 import { useGrid } from './grid-store'
+import { loadSavedAuth } from '@/lib/hemo-auth'
 
 export function NccEmergencyModal() {
   const tIce = useTranslations('ICE')
   const tCommon = useTranslations('Common')
-  const { nccAlertOpen, nccAlertData, dismissNccAlert, notify } = useGrid()
+  const { nccAlertOpen, nccAlertData, dismissNccAlert, notify, currentUser } = useGrid()
   const [isMobilizing, setIsMobilizing] = useState(false)
   const [mobilized, setMobilized] = useState(false)
   const [receiptMsg, setReceiptMsg] = useState('')
@@ -39,9 +40,14 @@ export function NccEmergencyModal() {
   const handleMobilize = async () => {
     setIsMobilizing(true)
     try {
+      const saved = loadSavedAuth()
+      const authToken = currentUser?.token || currentUser?.access_token || saved?.user?.token || saved?.user?.access_token
       const res = await fetch('/api/emergency/dispatch-ncc-coordinator', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           hospital_name: hospital,
           blood_group: group,

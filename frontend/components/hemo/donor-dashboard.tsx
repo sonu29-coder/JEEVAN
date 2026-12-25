@@ -117,9 +117,13 @@ export function DonorDashboard() {
           }
 
           const donorId = saved?.user?.id || saved?.user?.email || 'donor-d1'
+          const authToken = saved?.user?.token || saved?.user?.access_token
           await fetch('/api/donor/device-token', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            },
             body: JSON.stringify({
               donor_id: donorId,
               device_token: token,
@@ -212,9 +216,13 @@ export function DonorDashboard() {
   // Fetch ML Acceptance Probability & ETA from backend
   const fetchMlPrediction = () => {
     setIsMlLoading(true)
+    const authToken = saved?.user?.token || saved?.user?.access_token
     fetch('/api/ml/predict-donor-response', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
       body: JSON.stringify({
         donor_id: saved?.user?.token || 'DONOR-1108',
         name: donorName,

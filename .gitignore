@@ -16,4 +16,5 @@ backups/
 v/
 .DS_Store
 Thumbs.db
+frontend/tsconfig.tsbuildinfo
 

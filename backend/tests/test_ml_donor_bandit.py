@@ -205,6 +205,7 @@ def test_batch_rank_donors_applies_fatigue():
 
 def test_api_predict_and_feedback_endpoints():
     client = TestClient(app)
+    headers = {"Authorization": "Bearer DONOR-1108"}
 
     # 1. Test POST /api/ml/predict-donor-response
     response = client.post(
@@ -217,6 +218,7 @@ def test_api_predict_and_feedback_endpoints():
             "urgency_level": "critical",
             "hours_since_last_notified": 48.0,
         },
+        headers=headers,
     )
     assert response.status_code == 200
     data = response.json()
@@ -230,6 +232,7 @@ def test_api_predict_and_feedback_endpoints():
     fb_res = client.post(
         "/api/ml/feedback",
         json={"donor_id": "api-donor-1", "accepted": True},
+        headers=headers,
     )
     assert fb_res.status_code == 200
     fb_data = fb_res.json()

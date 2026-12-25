@@ -3087,10 +3087,10 @@ def get_clinical_storage_limits():
 
 
 @hemo_router.post("/expiry/schedule", response_model=ExpiryScheduleResponse)
-@router.post("/expiry/schedule", response_model=ExpiryScheduleResponse)
 def schedule_blood_unit(
     body: ExpiryScheduleRequest,
     session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
 ):
     """
     Schedules blood unit for surgical or clinical transfusion procedure.
@@ -4303,6 +4303,7 @@ def get_donors_within_radius(
     blood_group: Optional[str] = None,
     eligible_only: bool = True,
     session: Annotated[Session, Depends(get_session)] = None,
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))] = None,
 ):
     """
     PostGIS Spatial Query Engine: Finds donors within specified radius (km)
@@ -4366,7 +4367,10 @@ def get_corridor_buffer(body: Dict[str, Any]):
 # ---------------------------------------------------------------------
 
 @hemo_router.post("/ml/predict-donor-response")
-def predict_donor_response(body: Dict[str, Any]):
+def predict_donor_response(
+    body: Dict[str, Any],
+    user: Annotated[UserPayload, Depends(get_current_user)],
+):
     """
     Runs blended Heuristic + XGBoost prediction to determine
     donor acceptance probability, predicted response ETA, and key factors.
@@ -4391,7 +4395,10 @@ def predict_donor_response(body: Dict[str, Any]):
 
 @hemo_router.post("/ml/feedback")
 @app.post("/ml/feedback")
-def record_donor_feedback_endpoint(body: Dict[str, Any]):
+def record_donor_feedback_endpoint(
+    body: Dict[str, Any],
+    user: Annotated[UserPayload, Depends(get_current_user)],
+):
     """
     Submits binary feedback (accepted/declined) for donor dispatch,
     updating the LinUCB bandit parameters and saving state to disk.
@@ -4415,7 +4422,10 @@ def get_ml_metrics():
 
 
 @hemo_router.post("/ml/train-synthetic-model")
-def retrain_synthetic_model(samples: int = 3000):
+def retrain_synthetic_model(
+    admin_user: Annotated[UserPayload, Depends(require_admin)],
+    samples: int = 3000,
+):
     """Retrains the XGBoost model on a freshly generated synthetic dataset."""
     DONOR_PREDICTOR._initialize_or_train()
     return {
@@ -4432,7 +4442,10 @@ def retrain_synthetic_model(samples: int = 3000):
 
 
 @hemo_router.post("/dispatch/handshake")
-def complete_dispatch_handshake(body: DispatchDeliveryItem):
+def complete_dispatch_handshake(
+    body: DispatchDeliveryItem,
+    user: Annotated[UserPayload, Depends(require_courier)],
+):
     """
     Courier view delivery handshake: verifies pickup/delivery OTPs and cold chain status.
     """
@@ -4453,6 +4466,7 @@ def complete_dispatch_handshake(body: DispatchDeliveryItem):
 @hemo_router.post("/emergency/dispatch-ncc-coordinator")
 async def dispatch_ncc_coordinator_endpoint(
     body: Dict[str, Any],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "ADMIN"]))],
     x_user_language: Optional[str] = Header(None, alias="X-User-Language"),
 ):
     """
@@ -4561,7 +4575,10 @@ def get_ncc_coordinator_profile():
 
 
 @hemo_router.post("/fcm/send")
-def send_fcm_push(body: Dict[str, Any]):
+def send_fcm_push(
+    body: Dict[str, Any],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
+):
     """
     Dispatches a Firebase FCM push notification (real FCM with in-memory fallback).
     Enforces per-donor token-bucket rate limiting.
@@ -4585,7 +4602,10 @@ def send_fcm_push(body: Dict[str, Any]):
 
 
 @hemo_router.get("/fcm/notifications")
-def get_fcm_notifications(limit: int = 15):
+def get_fcm_notifications(
+    admin_user: Annotated[UserPayload, Depends(require_admin)],
+    limit: int = 15,
+):
     """Returns recent Firebase FCM notification delivery log."""
     return {
         "status": "SUCCESS",
@@ -4595,7 +4615,10 @@ def get_fcm_notifications(limit: int = 15):
 
 
 @hemo_router.post("/fcm/register-token")
-def register_fcm_token(body: Dict[str, Any]):
+def register_fcm_token(
+    body: Dict[str, Any],
+    user: Annotated[UserPayload, Depends(get_current_user)],
+):
     """Registers simulated Firebase device token."""
     user_id = body.get("user_id", "user-default")
     role = body.get("role", "ICU_HOSPITAL")
@@ -4610,6 +4633,7 @@ def register_fcm_token(body: Dict[str, Any]):
 def save_donor_device_token(
     body: Dict[str, Any],
     session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_donor)],
 ):
     """
     Saves a donor's device token for FCM push notifications.

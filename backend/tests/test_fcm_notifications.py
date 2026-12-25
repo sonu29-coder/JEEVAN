@@ -117,12 +117,21 @@ def test_fcm_real_sending_success():
 
 
 def test_api_save_donor_device_token(client):
+    # Unauthenticated request must be rejected
+    unauth = client.post(
+        "/api/donor/device-token",
+        json={"donor_id": "donor-sarah", "device_token": "fcm_token_device_sarah_12345"},
+    )
+    assert unauth.status_code == 401
+
+    headers = {"Authorization": "Bearer DONOR-1108"}
     response = client.post(
         "/api/donor/device-token",
         json={
             "donor_id": "donor-sarah",
             "device_token": "fcm_token_device_sarah_12345",
         },
+        headers=headers,
     )
     assert response.status_code == 200
     data = response.json()
@@ -137,6 +146,7 @@ def test_api_save_donor_device_token(client):
             "donor_id": "donor-vikram",
             "device_token": "fcm_token_device_vikram_67890",
         },
+        headers=headers,
     )
     assert response2.status_code == 200
     data2 = response2.json()
@@ -148,6 +158,8 @@ def test_api_donor_rate_limiting_via_fcm_send(client):
     FCM_ENGINE.donor_rate_limiter = DonorRateLimiter(capacity=2.0, refill_rate=0.1)
     FCM_ENGINE.save_donor_device_token("donor-sarah", "fcm_token_device_sarah_12345")
 
+    headers = {"Authorization": "Bearer HOSP-9042"}
+
     # Send 1st push
     res1 = client.post(
         "/api/fcm/send",
@@ -156,6 +168,7 @@ def test_api_donor_rate_limiting_via_fcm_send(client):
             "title": "Need O- Blood",
             "body": "Urgent requirement",
         },
+        headers=headers,
     )
     assert res1.status_code == 200
     assert res1.json()["success"] == 1
@@ -168,6 +181,7 @@ def test_api_donor_rate_limiting_via_fcm_send(client):
             "title": "Need O- Blood (Second Call)",
             "body": "Urgent requirement",
         },
+        headers=headers,
     )
     assert res2.status_code == 200
     assert res2.json()["success"] == 1
@@ -180,6 +194,7 @@ def test_api_donor_rate_limiting_via_fcm_send(client):
             "title": "Need O- Blood (Third Call)",
             "body": "Urgent requirement",
         },
+        headers=headers,
     )
     assert res3.status_code == 200
     data3 = res3.json()

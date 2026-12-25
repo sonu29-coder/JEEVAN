@@ -26,9 +26,16 @@ from sqlalchemy import func, select
 
 @pytest.fixture
 def client():
+    created_inv = False
+    created_bank = False
     with SessionLocal() as session:
-        count = session.scalar(select(func.count(Inventory.id))) or 0
-        if count == 0:
+        fresh_count = session.scalar(
+            select(func.count(Inventory.id)).where(
+                Inventory.status == "available",
+                Inventory.expiry_date > date.today(),
+            )
+        ) or 0
+        if fresh_count == 0:
             bank = session.get(BloodBank, "BB_RADAR")
             if not bank:
                 bank = BloodBank(
@@ -44,20 +51,38 @@ def client():
                     synthetic=True,
                 )
                 session.add(bank)
-            inv = Inventory(
-                id="INV_RADAR_01",
-                blood_bank_id="BB_RADAR",
-                blood_group="O+",
-                component="PRBC",
-                units=8,
-                expiry_date=date.today() + timedelta(days=20),
-                status="available",
-                synthetic=True,
-            )
-            session.add(inv)
+                session.flush()
+                created_bank = True
+            inv = session.get(Inventory, "INV_RADAR_01")
+            if not inv:
+                inv = Inventory(
+                    id="INV_RADAR_01",
+                    blood_bank_id="BB_RADAR",
+                    blood_group="O+",
+                    component="PRBC",
+                    units=8,
+                    expiry_date=date.today() + timedelta(days=20),
+                    status="available",
+                    synthetic=True,
+                )
+                session.add(inv)
+                created_inv = True
             session.commit()
-    with TestClient(app) as test_client:
-        yield test_client
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        if created_inv or created_bank:
+            with SessionLocal() as session:
+                if created_inv:
+                    row = session.get(Inventory, "INV_RADAR_01")
+                    if row:
+                        session.delete(row)
+                if created_bank:
+                    brow = session.get(BloodBank, "BB_RADAR")
+                    if brow:
+                        session.delete(brow)
+                session.commit()
 
 
 def test_arrhenius_normal_temperature_no_reduction():
