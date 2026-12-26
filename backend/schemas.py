@@ -487,6 +487,7 @@ class ExpiryScheduleRequest(APIModel):
 
 
 class ExpiryScheduleResponse(APIModel):
+    schedule_id: Optional[str] = None
     status: str
     stock_id: str
     blood_group: str

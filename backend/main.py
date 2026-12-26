@@ -3328,6 +3328,7 @@ def schedule_blood_unit(
     session.commit()
 
     return ExpiryScheduleResponse(
+        schedule_id=schedule_code,
         status="SCHEDULED",
         stock_id=inv.id,
         blood_group=inv.blood_group,
