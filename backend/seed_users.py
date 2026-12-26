@@ -4,13 +4,14 @@ Creates Administrator, Hospital Physician, Blood Bank Admin, Donor, and Logistic
 Uses bcrypt password hashing and marks all demo accounts as synthetic.
 """
 
+from datetime import date, timedelta
 import sys
 from uuid import uuid4
 from sqlalchemy import select
 
 from backend.auth import hash_password, normalize_role
 from backend.database import SessionLocal
-from backend.models import User
+from backend.models import Donor, User
 
 DEFAULT_USERS = [
     {
@@ -93,6 +94,55 @@ def seed_users():
                 )
                 session.add(user)
                 created_count += 1
+        # Ensure demo donor user accounts have linked persisted Donor rows (prevents dangling entity_id)
+        demo_donors = [
+            {
+                "id": "d2",
+                "donor_code": "DONOR-1109",
+                "name": "Sneha Menon",
+                "blood_group": "O-",
+                "phone": "+919847234567",
+                "email": "sneha.donor@gmail.com",
+                "latitude": 13.0540,
+                "longitude": 80.2500,
+                "donation_count": 5,
+            },
+            {
+                "id": "d1",
+                "donor_code": "DONOR-1108",
+                "name": "Aarav Sharma",
+                "blood_group": "B+",
+                "phone": "+919876543210",
+                "email": "donor.aarav@gmail.com",
+                "latitude": 13.0820,
+                "longitude": 80.2750,
+                "donation_count": 8,
+            },
+        ]
+        for dd in demo_donors:
+            existing_donor = session.get(Donor, dd["id"])
+            if not existing_donor:
+                session.add(
+                    Donor(
+                        id=dd["id"],
+                        donor_code=dd["donor_code"],
+                        name=dd["name"],
+                        blood_group=dd["blood_group"],
+                        phone=dd["phone"],
+                        phone_verified=True,
+                        email=dd["email"],
+                        latitude=dd["latitude"],
+                        longitude=dd["longitude"],
+                        last_donation_date=date.today() - timedelta(days=120),
+                        donation_count=dd["donation_count"],
+                        response_rate=0.92,
+                        eligible=True,
+                        synthetic=True,
+                        source="seed",
+                        city="Chennai",
+                    )
+                )
+
         session.commit()
         print(f"Seeded users successfully: {created_count} created, {updated_count} updated.")
     except Exception as exc:

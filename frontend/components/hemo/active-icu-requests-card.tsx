@@ -96,11 +96,20 @@ export function ActiveIcuRequestsCard() {
                   </p>
                 </div>
 
-                <div className="shrink-0 text-right">
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/10 px-2 py-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="size-3" />
-                    <span>Saved in Grid</span>
-                  </span>
+                <div className="shrink-0 text-right flex flex-col items-end gap-1">
+                  {typeof req.pledgedCount === 'number' && req.pledgedCount > 0 ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="size-3" />
+                      <span>
+                        {req.pledgedCount} Donor{req.pledgedCount === 1 ? '' : 's'} Pledged
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/10 px-2 py-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="size-3" />
+                      <span>Saved in Grid</span>
+                    </span>
+                  )}
                 </div>
               </li>
             )

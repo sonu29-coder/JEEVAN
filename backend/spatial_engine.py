@@ -50,7 +50,28 @@ class PostGISSpatialEngine:
         self.db_engine = db_engine
         self.is_sqlite = db_engine.url.drivername.startswith("sqlite")
         self.is_postgres = "postgres" in db_engine.url.drivername
+        self._postgis_available: Optional[bool] = None
         self._init_sqlite_spatial_functions()
+
+    def _has_postgis(self, session: Session) -> bool:
+        """Probe once whether the PostGIS extension is installed without poisoning caller transactions."""
+        if not self.is_postgres:
+            return False
+        if self._postgis_available is not None:
+            return self._postgis_available
+        try:
+            row = session.execute(
+                text("SELECT 1 FROM pg_extension WHERE extname = 'postgis'")
+            ).fetchone()
+            self._postgis_available = row is not None
+        except Exception as exc:
+            logger.debug("PostGIS availability check failed: %s", exc)
+            try:
+                session.rollback()
+            except Exception:
+                pass
+            self._postgis_available = False
+        return self._postgis_available
 
     def _init_sqlite_spatial_functions(self):
         """Register spatial functions directly onto SQLite connections."""
@@ -91,8 +112,8 @@ class PostGISSpatialEngine:
         """
         radius_meters = radius_km * 1000.0
 
-        # Try native PostGIS query if PostgreSQL with PostGIS is available
-        if self.is_postgres:
+        # Try native PostGIS query only if PostgreSQL with PostGIS extension is installed
+        if self._has_postgis(session):
             try:
                 bg_filter = "AND blood_group = :bg" if blood_group else ""
                 elig_filter = "AND eligible = TRUE" if eligible_only else ""
@@ -134,6 +155,10 @@ class PostGISSpatialEngine:
                 return results
             except Exception as e:
                 logger.info("Native PostGIS query fallback to spatial emulation: %s", e)
+                try:
+                    session.rollback()
+                except Exception:
+                    pass
 
         # Fallback / SQLite Geodesic Bounding Box Query
         lat_delta = radius_km / 111.0

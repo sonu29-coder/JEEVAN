@@ -61,6 +61,54 @@ interface MlPrediction {
   key_factors?: string[]
 }
 
+interface DonorProfileMe {
+  donor_id: string
+  donor_code: string
+  name: string
+  blood_group: string
+  email: string | null
+  latitude: number
+  longitude: number
+  last_donation_date: string | null
+  last_donated_days: number
+  cooldown_active: boolean
+  eligible: boolean
+  donation_count: number
+  phone_verified: boolean
+}
+
+interface DonorPledgeRecord {
+  id: string
+  request_id: string
+  donor_id: string
+  donor_name: string
+  donor_blood_group: string
+  status: 'pledged' | 'declined' | 'cancelled' | 'arrived' | 'completed'
+  response_note: string | null
+  eta_minutes: number | null
+  pledged_at: string
+  updated_at: string
+  total_pledged_count: number
+  persisted: boolean
+}
+
+interface DonorFeedItem {
+  id: string
+  request_code: string
+  hospital_id: string | null
+  hospital_name: string
+  blood_group: string
+  component: string
+  units_required: number
+  urgency: string
+  status: string
+  distance_km: number
+  compatible: boolean
+  pledged_count: number
+  my_pledge: DonorPledgeRecord | null
+  created_at: string | null
+}
+
 interface IdentityVerificationStatus {
   verification_status: 'not_started' | 'pending' | 'verified' | 'failed'
   provider: string
@@ -72,22 +120,150 @@ interface IdentityVerificationStatus {
 export function DonorDashboard() {
   const tDonor = useTranslations('Donor')
   const tCommon = useTranslations('Common')
-  const { emergencies, responses, respond, notify } = useGrid()
+  const { notify, currentUser } = useGrid()
   const saved = loadSavedAuth()
-  const donorName = saved?.user?.name || 'Aarav Sharma'
-  const donorGroup = saved?.user?.email?.includes('sneha') ? 'O-' : 'B+'
-  const identityToken = saved?.user?.access_token || saved?.user?.token
+  const identityToken =
+    currentUser?.access_token || currentUser?.token || saved?.user?.access_token || saved?.user?.token
+
+  // Real database-backed donor profile & active feed (NOT local React context)
+  const [donorProfile, setDonorProfile] = useState<DonorProfileMe | null>(null)
+  const [feedRequests, setFeedRequests] = useState<DonorFeedItem[]>([])
+  const [isFeedLoading, setIsFeedLoading] = useState(true)
+  const [feedError, setFeedError] = useState<string | null>(null)
+  const [pledgeSubmittingId, setPledgeSubmittingId] = useState<string | null>(null)
+  const [pledgeError, setPledgeError] = useState<string | null>(null)
+
+  const donorName = donorProfile?.name || saved?.user?.name || 'Donor'
+  const donorGroup = donorProfile?.blood_group || (saved?.user?.email?.includes('sneha') ? 'O-' : 'B+')
   const [identityStatus, setIdentityStatus] = useState<IdentityVerificationStatus | null>(null)
   const [isIdentityLoading, setIsIdentityLoading] = useState(true)
   const [isIdentityStarting, setIsIdentityStarting] = useState(false)
   const [identityError, setIdentityError] = useState<string | null>(null)
   const [isNavOpen, setIsNavOpen] = useState(false)
 
-  const pending = emergencies.filter((e) => !responses[e.id])
-  const alert = pending.find((e) => e.group === donorGroup) ?? pending[0] ?? emergencies[0]
-  const hospital = alert ? siteById(ICUS, alert.icuId) : undefined
-  const km = hospital ? distanceKm(USER_LOCATION, hospital.position) : 2.4
-  const response = alert ? responses[alert.id] : undefined
+  // Fetch donor profile & active blood requirements with real persisted pledge status
+  const loadDonorFeedFromDb = async () => {
+    if (!identityToken) {
+      setIsFeedLoading(false)
+      setFeedError('Please sign in with a donor account to view live blood requests.')
+      return
+    }
+    setIsFeedLoading(true)
+    setFeedError(null)
+    try {
+      const res = await fetch('/api/requests/donor-feed', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${identityToken}` },
+        signal: AbortSignal.timeout(6000),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data) {
+        setFeedError(data?.detail || `Could not load donor feed (HTTP ${res.status}).`)
+        setFeedRequests([])
+        return
+      }
+      setDonorProfile(data.donor)
+      setFeedRequests(Array.isArray(data.requests) ? data.requests : [])
+    } catch {
+      setFeedError('Unable to reach backend to load active blood requests.')
+    } finally {
+      setIsFeedLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadDonorFeedFromDb()
+  }, [identityToken])
+
+  // Choose the highest-priority active request (prefer unresponded compatible, fallback to first)
+  const feedAlert =
+    feedRequests.find((r) => !r.my_pledge && r.compatible) ??
+    feedRequests.find((r) => !r.my_pledge) ??
+    feedRequests[0]
+
+  const alert = feedAlert
+    ? {
+        id: feedAlert.id,
+        icuId: feedAlert.hospital_id || 'icu-rggh',
+        group: feedAlert.blood_group as keyof typeof URGENCY_LABELS extends never ? any : any,
+        component: (feedAlert.component === 'Platelets'
+          ? 'Platelets'
+          : feedAlert.component === 'Whole Blood'
+          ? 'Whole Blood'
+          : 'PRBC') as keyof typeof COMPONENT_LABELS,
+        urgency: (feedAlert.urgency === 'CRITICAL'
+          ? 'CRITICAL'
+          : feedAlert.urgency === 'ROUTINE' || feedAlert.urgency === 'NORMAL'
+          ? 'ROUTINE'
+          : 'HIGH') as keyof typeof URGENCY_LABELS,
+        units: feedAlert.units_required,
+      }
+    : undefined
+
+  const hospital = feedAlert
+    ? siteById(ICUS, feedAlert.hospital_id || feedAlert.hospital_name) || {
+        id: feedAlert.hospital_id || 'icu-rggh',
+        name: feedAlert.hospital_name,
+        short: feedAlert.hospital_name,
+        position: USER_LOCATION,
+      }
+    : undefined
+  const km = feedAlert ? feedAlert.distance_km : 0
+  const myPledge = feedAlert?.my_pledge ?? null
+
+  const submitPledgeToDb = async (requestId: string, status: 'pledged' | 'declined' | 'cancelled') => {
+    if (!identityToken) {
+      const msg = 'Please sign in as a donor to respond to blood requests.'
+      setPledgeError(msg)
+      notify(msg, 'error')
+      return
+    }
+    setPledgeSubmittingId(requestId)
+    setPledgeError(null)
+    try {
+      const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}/pledge`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${identityToken}`,
+        },
+        body: JSON.stringify({ status }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !data.persisted) {
+        const msg = data?.detail || `Failed to save pledge (HTTP ${res.status}).`
+        setPledgeError(msg)
+        notify(msg, 'error')
+        return
+      }
+      const savedPledge = data as DonorPledgeRecord
+      setFeedRequests((prev) =>
+        prev.map((item) =>
+          item.id === requestId
+            ? {
+                ...item,
+                my_pledge: savedPledge,
+                pledged_count: savedPledge.total_pledged_count,
+              }
+            : item,
+        ),
+      )
+      notify(
+        status === 'pledged'
+          ? `✅ Pledge saved (${savedPledge.id})! Hospital notified.`
+          : status === 'declined'
+          ? 'Marked as not available.'
+          : 'Pledge cancelled.',
+        status === 'pledged' ? 'success' : 'info',
+      )
+    } catch {
+      const msg = 'Network error: could not save pledge to the database.'
+      setPledgeError(msg)
+      notify(msg, 'error')
+    } finally {
+      setPledgeSubmittingId(null)
+    }
+  }
 
   // Background registration: request notification permission and sync device token (no visual changes)
   useEffect(() => {
@@ -422,20 +598,41 @@ export function DonorDashboard() {
           </section>
         )}
 
-        {/* Emergency Alert & Pledge to Donate Card */}
-        {alert && hospital && (
+        {/* Emergency Alert & Database-Backed Pledge Card */}
+        {isFeedLoading ? (
+          <section className="rounded-[30px] border border-border bg-card p-6 text-center shadow-sm">
+            <Loader2 className="mx-auto size-5 animate-spin text-coral" />
+            <p className="mt-2 text-xs font-semibold text-muted-foreground">Loading live blood requests from database...</p>
+          </section>
+        ) : feedError ? (
+          <section className="rounded-[30px] border border-red-500/30 bg-red-500/10 p-5 text-red-700 dark:text-red-300 shadow-sm">
+            <div className="flex items-start gap-2">
+              <CircleAlert className="size-4 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <p className="text-xs font-bold">{feedError}</p>
+                <button
+                  type="button"
+                  onClick={loadDonorFeedFromDb}
+                  className="mt-2 inline-flex items-center gap-1 rounded-xl bg-red-600 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <RefreshCw className="size-3" /> Retry
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : alert && hospital && feedAlert ? (
           <section
             aria-labelledby="donor-alert-title"
             className="relative overflow-hidden rounded-[30px] bg-coral p-5 text-white shadow-lg shadow-coral/25"
           >
             <div className="relative">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-2.5 py-0.5 text-[11px] font-bold tracking-wide uppercase">
                   <span className="size-2 animate-pulse rounded-full bg-white" aria-hidden="true" />
                   {URGENCY_LABELS[alert.urgency].title}
                 </span>
                 <span className="text-[11px] font-extrabold bg-white/20 border border-white/30 rounded-full px-2 py-0.5">
-                  {tDonor('geofenceActive')}
+                  {feedAlert.pledged_count} pledged
                 </span>
               </div>
 
@@ -446,36 +643,83 @@ export function DonorDashboard() {
                 {`${alert.units} ${alert.units === 1 ? 'unit' : 'units'} • ${km.toFixed(1)} km`}
               </p>
               <p className="mt-1.5 text-xs text-white/85">
-                {`${hospital.name} (${COMPONENT_LABELS[alert.component]})`}
+                {`${hospital.name} (${COMPONENT_LABELS[alert.component] || feedAlert.component})`}
               </p>
 
-              {response ? (
-                <p className="mt-4 flex items-center gap-2 rounded-2xl bg-white/15 px-3.5 py-2.5 text-xs font-bold">
-                  {response === 'help' && <CheckCircle2 className="size-4" aria-hidden="true" />}
-                  {response === 'help' ? tDonor('pledgedSuccess') : 'Marked as not available'}
-                </p>
+              {pledgeError && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-xl bg-black/25 border border-white/30 px-3 py-2 text-[11px] font-semibold text-white"
+                >
+                  {pledgeError}
+                </div>
+              )}
+
+              {myPledge && myPledge.status === 'pledged' ? (
+                <div className="mt-4 rounded-2xl bg-white/15 px-3.5 py-2.5 text-xs font-bold space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="size-4" aria-hidden="true" />
+                      <span>Pledged ({myPledge.id})</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={pledgeSubmittingId === feedAlert.id}
+                      onClick={() => submitPledgeToDb(feedAlert.id, 'cancelled')}
+                      className="text-[10px] underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                    >
+                      {pledgeSubmittingId === feedAlert.id ? 'Cancelling...' : 'Cancel'}
+                    </button>
+                  </div>
+                  <p className="text-[10px] font-medium text-white/85">
+                    Saved in database at {new Date(myPledge.pledged_at).toLocaleString()}
+                  </p>
+                </div>
+              ) : myPledge && myPledge.status === 'declined' ? (
+                <div className="mt-4 flex items-center justify-between gap-2 rounded-2xl bg-white/15 px-3.5 py-2.5 text-xs font-bold">
+                  <span>Marked as not available</span>
+                  <button
+                    type="button"
+                    disabled={pledgeSubmittingId === feedAlert.id}
+                    onClick={() => submitPledgeToDb(feedAlert.id, 'pledged')}
+                    className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-black text-coral-strong cursor-pointer disabled:opacity-60"
+                  >
+                    I Can Help Now
+                  </button>
+                </div>
               ) : (
                 <div className="mt-4 flex gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      respond(alert.id, 'help')
-                      notify(tDonor('pledgedSuccess'), 'success')
-                    }}
-                    className="flex-1 rounded-2xl bg-white py-3 text-xs font-black text-coral-strong shadow-md active:scale-95 transition-transform"
+                    disabled={pledgeSubmittingId === feedAlert.id}
+                    onClick={() => submitPledgeToDb(feedAlert.id, 'pledged')}
+                    className="flex-1 rounded-2xl bg-white py-3 text-xs font-black text-coral-strong shadow-md active:scale-95 transition-transform disabled:opacity-60 cursor-pointer flex items-center justify-center gap-1.5"
                   >
-                    {tDonor('pledgeToDonateButton')}
+                    {pledgeSubmittingId === feedAlert.id && <Loader2 className="size-3.5 animate-spin" />}
+                    <span>{tDonor('pledgeToDonateButton')}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => respond(alert.id, 'declined')}
-                    className="rounded-2xl border border-white/40 px-3.5 py-3 text-xs font-bold hover:bg-white/10"
+                    disabled={pledgeSubmittingId === feedAlert.id}
+                    onClick={() => submitPledgeToDb(feedAlert.id, 'declined')}
+                    className="rounded-2xl border border-white/40 px-3.5 py-3 text-xs font-bold hover:bg-white/10 disabled:opacity-60 cursor-pointer"
                   >
                     {tCommon('cancel')}
                   </button>
                 </div>
               )}
             </div>
+          </section>
+        ) : (
+          <section className="rounded-[30px] border border-dashed border-border bg-card p-6 text-center shadow-sm">
+            <p className="text-xs font-bold text-foreground">No active emergency requests right now</p>
+            <button
+              type="button"
+              onClick={loadDonorFeedFromDb}
+              className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-coral cursor-pointer"
+            >
+              <RefreshCw className="size-3" /> Refresh
+            </button>
           </section>
         )}
 

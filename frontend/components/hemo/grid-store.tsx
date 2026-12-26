@@ -64,9 +64,9 @@ interface GridContextValue {
   prioritizedUnits: Record<string, { reason: string; timestamp: number }>
   redistributedUnits: Record<string, { targetBankId: string; targetBankName: string; dispatchCode: string; timestamp: number }>
   prioritizeStockUnit: (id: string, reason?: string) => Promise<boolean>
-  redistributeStockUnit: (id: string, targetBankId: string, notes?: string) => Promise<string>
+  redistributeStockUnit: (id: string, targetBankId: string, notes?: string) => Promise<string | null>
   quarantineStockUnit: (id: string) => Promise<boolean>
-  createFastDispatch: (group?: string, bankId?: string, icuId?: string) => string
+  createFastDispatch: (group?: string, bankId?: string, icuId?: string) => Promise<string | null>
 }
 
 const GridContext = createContext<GridContextValue | null>(null)
@@ -255,17 +255,9 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
             const prevLockedMap = new Map(
               prev.filter((p) => p.lockedByIcuId).map((p) => [p.id, { lockedByIcuId: p.lockedByIcuId, lockedUntil: p.lockedUntil, lockId: p.lockId }])
             )
-            return items.map((it: any, idx: number) => {
+            return items.map((it: any) => {
               const prevLock = prevLockedMap.get(it.id)
-              const lockInfo = prevLock || (idx === 0 ? {
-                lockedByIcuId: 'icu-westfort',
-                lockedUntil: Date.now() + 14 * 60_000,
-                lockId: 'LCK-8F21',
-              } : idx === 1 ? {
-                lockedByIcuId: 'icu-elite',
-                lockedUntil: Date.now() + 12 * 60_000,
-                lockId: 'LCK-4F2A',
-              } : { lockedByIcuId: null, lockedUntil: null, lockId: null })
+              const lockInfo = prevLock || { lockedByIcuId: null, lockedUntil: null, lockId: null }
 
               return {
                 id: it.id,
@@ -273,7 +265,7 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
                 group: it.blood_group,
                 component: it.component === 'PRBC' ? 'PRBC' : it.component === 'Platelets' ? 'Platelets' : 'Whole Blood',
                 units: it.available_units ?? it.units,
-                expiresInDays: Math.max(1, Math.round((new Date(it.expiry_date).getTime() - Date.now()) / 86400000)),
+                expiresInDays: Math.max(0, Math.round((new Date(it.expiry_date).getTime() - Date.now()) / 86400000)),
                 ...lockInfo,
               }
             })
@@ -336,60 +328,110 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
   >({})
 
   const prioritizeStockUnit = useCallback(async (id: string, reason: string = 'FEFO Surgical Priority') => {
-    setPrioritizedUnits((prev) => ({
-      ...prev,
-      [id]: { reason, timestamp: Date.now() },
-    }))
+    const saved = loadSavedAuth()
+    const token =
+      currentUser?.token ||
+      currentUser?.access_token ||
+      saved?.user?.token ||
+      saved?.user?.access_token
+    if (!token) {
+      notify('Please sign in as a hospital or blood bank user to prioritize units.', 'error')
+      return false
+    }
     try {
-      await fetch(`/api/inventory/${id}/prioritize`, {
+      const res = await fetch(`/api/inventory/${encodeURIComponent(id)}/prioritize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer HOSP-9042' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ reason, clinical_case: 'Emergency / Elective Surgery' }),
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(5000),
       })
-    } catch {}
-    return true
-  }, [])
-
-  const redistributeStockUnit = useCallback(async (id: string, targetBankId: string, notes?: string) => {
-    const target = siteById(BANKS, targetBankId)
-    const code = `TRF-${Math.random().toString(16).slice(2, 8).toUpperCase()}`
-    setRedistributedUnits((prev) => ({
-      ...prev,
-      [id]: {
-        targetBankId,
-        targetBankName: target?.name ?? 'Designated Hospital Blood Bank',
-        dispatchCode: code,
-        timestamp: Date.now(),
-      },
-    }))
-    try {
-      const res = await fetch(`/api/inventory/${id}/redistribute`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer HOSP-9042' },
-        body: JSON.stringify({ target_bank_id: targetBankId, courier_notes: notes }),
-        signal: AbortSignal.timeout(2000),
-      })
-      if (res.ok) {
-        const data = await res.json()
-        return data.dispatch_code || code
+      const data = await res.json().catch(() => null)
+      if (!res.ok || data?.persisted !== true) {
+        notify(data?.detail || `Could not prioritize unit (HTTP ${res.status}).`, 'error')
+        return false
       }
-    } catch {}
-    return code
-  }, [])
+      setPrioritizedUnits((prev) => ({
+        ...prev,
+        [id]: { reason, timestamp: Date.now() },
+      }))
+      return true
+    } catch {
+      notify('Network error prioritizing unit. Change was not saved.', 'error')
+      return false
+    }
+  }, [currentUser, notify])
+
+  const redistributeStockUnit = useCallback(async (id: string, targetBankId: string, notes?: string): Promise<string | null> => {
+    const saved = loadSavedAuth()
+    const token =
+      currentUser?.token ||
+      currentUser?.access_token ||
+      saved?.user?.token ||
+      saved?.user?.access_token
+    if (!token) {
+      notify('Please sign in as a hospital or blood bank user to initiate transfers.', 'error')
+      return null
+    }
+    const target = siteById(BANKS, targetBankId)
+    try {
+      const res = await fetch(`/api/inventory/${encodeURIComponent(id)}/redistribute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ target_bank_id: targetBankId, courier_notes: notes }),
+        signal: AbortSignal.timeout(5000),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || data?.persisted !== true || !data?.dispatch_code) {
+        notify(data?.detail || `Transfer request failed (HTTP ${res.status}).`, 'error')
+        return null
+      }
+      const code: string = data.dispatch_code
+      setRedistributedUnits((prev) => ({
+        ...prev,
+        [id]: {
+          targetBankId,
+          targetBankName: data.target_blood_bank || target?.name || 'Designated Hospital Blood Bank',
+          dispatchCode: code,
+          timestamp: Date.now(),
+        },
+      }))
+      return code
+    } catch {
+      notify('Network error initiating transfer. No transfer was created.', 'error')
+      return null
+    }
+  }, [currentUser, notify])
 
   const quarantineStockUnit = useCallback(async (id: string) => {
-    setStock((list) => list.filter((s) => s.id !== id))
+    const saved = loadSavedAuth()
+    const token =
+      currentUser?.token ||
+      currentUser?.access_token ||
+      saved?.user?.token ||
+      saved?.user?.access_token
+    if (!token) {
+      notify('Please sign in as a hospital or blood bank user to quarantine units.', 'error')
+      return false
+    }
     try {
-      await fetch(`/api/inventory/${id}`, {
+      const res = await fetch(`/api/inventory/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer HOSP-9042' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ status: 'quarantined' }),
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(5000),
       })
-    } catch {}
-    return true
-  }, [])
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        notify(data?.detail || `Could not quarantine unit (HTTP ${res.status}).`, 'error')
+        return false
+      }
+      setStock((list) => list.filter((s) => s.id !== id))
+      return true
+    } catch {
+      notify('Network error quarantining unit. Status was not changed.', 'error')
+      return false
+    }
+  }, [currentUser, notify])
 
   const refreshEmergencies = useCallback(async () => {
     try {
@@ -429,6 +471,7 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
                   ? 'ROUTINE'
                   : 'HIGH',
               units: r.units,
+              pledgedCount: typeof r.pledged_count === 'number' ? r.pledged_count : 0,
             }
           })
           setEmergencies(liveEmergencies)
@@ -457,38 +500,53 @@ export function GridProvider({ children, initialRole }: { children: ReactNode; i
   }, [])
 
   const createFastDispatch = useCallback(
-    (group: string = 'O-', bankId: string = 'bank-ima', icuId: string = 'icu-rggh') => {
-      const newLockId = `LCK-${Math.random().toString(16).slice(2, 6).toUpperCase()}`
-      const newStockId = `s-${Date.now().toString(36)}`
-      const newDispatch: StockItem = {
-        id: newStockId,
-        bankId,
-        group: group as any,
-        component: 'PRBC',
-        units: 1,
-        expiresInDays: 7,
-        lockedByIcuId: icuId,
-        lockedUntil: Date.now() + 15 * 60_000,
-        lockId: newLockId,
+    async (group: string = 'O-', bankId: string = 'bank-ima', icuId: string = 'icu-rggh'): Promise<string | null> => {
+      const saved = loadSavedAuth()
+      const token =
+        currentUser?.token ||
+        currentUser?.access_token ||
+        saved?.user?.token ||
+        saved?.user?.access_token
+      if (!token) {
+        notify('Please sign in as a courier or admin to create a dispatch.', 'error')
+        return null
       }
-      setStock((prev) => [newDispatch, ...prev.filter((p) => p.id !== newStockId)])
-      notify(`⚡ Priority dispatch initiated for ${group} PRBC!`, 'success')
-      // Background ping to backend if active
-      fetch('/api/dispatches/fast-create', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          blood_group: group,
-          component_type: 'PRBC',
-          bank_id: bankId,
-          icu_id: icuId,
-          lock_id: newLockId,
-          stock_id: newStockId,
-        }),
-      }).catch(() => {})
-      return newStockId
+
+      const newLockId = `LCK-${Math.random().toString(16).slice(2, 6).toUpperCase()}`
+      try {
+        const res = await fetch('/api/dispatches/fast-create', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            blood_group: group,
+            component_type: 'PRBC',
+            bank_id: bankId,
+            icu_id: icuId,
+            lock_id: newLockId,
+          }),
+        })
+        const data = await res.json().catch(() => null)
+        if (!res.ok) {
+          const detail = data?.detail || `Dispatch creation failed (HTTP ${res.status}).`
+          notify(detail, 'error')
+          return null
+        }
+        const persistedId: string = data?.dispatch_id
+        if (!persistedId || data?.persisted !== true) {
+          notify('Dispatch was not confirmed as saved by the server.', 'error')
+          return null
+        }
+        notify(`Priority dispatch ${persistedId} saved for ${group} PRBC.`, 'success')
+        return persistedId
+      } catch {
+        notify('Network error while creating dispatch. No record was saved.', 'error')
+        return null
+      }
     },
-    [notify],
+    [currentUser, notify],
   )
 
   const value = useMemo(

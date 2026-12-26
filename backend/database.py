@@ -7,6 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from redis import Redis
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -22,22 +23,48 @@ for env_path in (
     if env_path.is_file():
         load_dotenv(env_path, override=False)
 
-DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
-if not DATABASE_URL:
-    DATABASE_URL = "postgresql+psycopg://jeevan:jeevan@localhost:5432/jeevan"
-elif DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
-elif DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
-elif DATABASE_URL.startswith("postgresql+psycopg2://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
-elif DATABASE_URL.startswith("sqlite:///./"):
-    rel_path = DATABASE_URL[len("sqlite:///./"):]
-    DATABASE_URL = f"sqlite:///{(PROJECT_ROOT / rel_path).resolve().as_posix()}"
+
+def _resolve_database_url() -> str | URL:
+    """Resolve DATABASE_URL strictly from environment variables (no hardcoded credentials)."""
+    raw_url = (os.getenv("DATABASE_URL") or "").strip()
+    if raw_url:
+        if raw_url.startswith("postgres://"):
+            return raw_url.replace("postgres://", "postgresql+psycopg://", 1)
+        if raw_url.startswith("postgresql://"):
+            return raw_url.replace("postgresql://", "postgresql+psycopg://", 1)
+        if raw_url.startswith("postgresql+psycopg2://"):
+            return raw_url.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
+        if raw_url.startswith("sqlite:///./"):
+            rel_path = raw_url[len("sqlite:///./"):]
+            return f"sqlite:///{(PROJECT_ROOT / rel_path).resolve().as_posix()}"
+        return raw_url
+
+    pg_user = (os.getenv("POSTGRES_USER") or "").strip()
+    pg_password = os.getenv("POSTGRES_PASSWORD")
+    pg_host = (os.getenv("POSTGRES_HOST") or "localhost").strip()
+    pg_port = int(os.getenv("POSTGRES_PORT") or "5432")
+    pg_db = (os.getenv("POSTGRES_DB") or "jeevan").strip()
+    if pg_user and pg_password is not None:
+        return URL.create(
+            drivername="postgresql+psycopg",
+            username=pg_user,
+            password=pg_password,
+            host=pg_host,
+            port=pg_port,
+            database=pg_db,
+        )
+
+    raise RuntimeError(
+        "DATABASE_URL is not configured. Set DATABASE_URL (or POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB) "
+        "in your environment or git-ignored .env/.env.local file."
+    )
 
 
-is_sqlite_url = DATABASE_URL.startswith("sqlite://")
-is_memory_sqlite = DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}
+DATABASE_URL = _resolve_database_url()
+_db_url_str = DATABASE_URL.render_as_string(hide_password=True) if isinstance(DATABASE_URL, URL) else DATABASE_URL
+
+is_sqlite_url = _db_url_str.startswith("sqlite://")
+is_memory_sqlite = _db_url_str in {"sqlite://", "sqlite:///:memory:"}
 
 engine_options: dict = {"pool_pre_ping": True}
 if is_sqlite_url:
@@ -49,8 +76,19 @@ else:
     engine_options["max_overflow"] = int(os.getenv("DB_MAX_OVERFLOW", "20"))
     engine_options["pool_recycle"] = int(os.getenv("DB_POOL_RECYCLE_SECONDS", "1800"))
     engine_options["pool_timeout"] = int(os.getenv("DB_POOL_TIMEOUT_SECONDS", "10"))
+    connect_args: dict = {"connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT_SECONDS", "5"))}
+    sslmode = (os.getenv("DB_SSLMODE") or "").strip()
+    if sslmode:
+        connect_args["sslmode"] = sslmode
+    engine_options["connect_args"] = connect_args
 
 engine = create_engine(DATABASE_URL, **engine_options)
+
+
+def masked_database_url(target_engine=None) -> str:
+    """Return the active database URL with credentials masked for safe logging."""
+    eng = target_engine or engine
+    return eng.url.render_as_string(hide_password=True)
 
 
 if is_sqlite_url:
@@ -120,7 +158,7 @@ def ensure_column_migrations(target_engine=None):
     eng = target_engine or engine
     is_sqlite = eng.dialect.name == "sqlite"
     bool_default = "0" if is_sqlite else "FALSE"
-    dt_type = "DATETIME" if is_sqlite else "TIMESTAMP"
+    dt_type = "DATETIME" if is_sqlite else "TIMESTAMPTZ"
 
     try:
         with eng.begin() as conn:
@@ -221,6 +259,20 @@ def ensure_column_migrations(target_engine=None):
                     conn.execute(text("ALTER TABLE delivery_records ADD COLUMN proof_of_handover_status VARCHAR(40)"))
                 if "data_source" not in deliv_cols:
                     conn.execute(text("ALTER TABLE delivery_records ADD COLUMN data_source VARCHAR(80)"))
+                if "pickup_otp_hash" not in deliv_cols:
+                    conn.execute(text("ALTER TABLE delivery_records ADD COLUMN pickup_otp_hash VARCHAR(64)"))
+                if "delivery_otp_hash" not in deliv_cols:
+                    conn.execute(text("ALTER TABLE delivery_records ADD COLUMN delivery_otp_hash VARCHAR(64)"))
+                if "failed_otp_attempts" not in deliv_cols:
+                    conn.execute(text("ALTER TABLE delivery_records ADD COLUMN failed_otp_attempts INTEGER DEFAULT 0"))
+                if "stock_id" not in deliv_cols:
+                    conn.execute(text("ALTER TABLE delivery_records ADD COLUMN stock_id VARCHAR(40)"))
+                if "cusum_score" not in deliv_cols:
+                    conn.execute(text("ALTER TABLE delivery_records ADD COLUMN cusum_score FLOAT DEFAULT 0.0"))
+                if "cold_chain_alert" not in deliv_cols:
+                    conn.execute(text(f"ALTER TABLE delivery_records ADD COLUMN cold_chain_alert BOOLEAN DEFAULT {bool_default}"))
+                if "updated_at" not in deliv_cols:
+                    conn.execute(text(f"ALTER TABLE delivery_records ADD COLUMN updated_at {dt_type}"))
 
             # Performance & lookup indexes (idempotent across SQLite & PostgreSQL)
             index_statements = [

@@ -1,11 +1,17 @@
 """
 Shared pytest defaults for JEEVAN backend tests.
 
-Ensures deterministic isolation from local `.env` demo settings and configures
->=32-byte test-only secrets so PyJWT runs without insecure-key warnings.
+CRITICAL SAFETY: Always forces an isolated in-memory SQLite database (`sqlite://`)
+before any test imports `backend.database` / `backend.main`, preventing tests that
+call `Base.metadata.drop_all()` from ever wiping a configured PostgreSQL database.
+To run tests against a dedicated disposable PostgreSQL test database, set
+`JEEVAN_TEST_DATABASE_URL` explicitly.
 """
 
 import os
+
+_test_db_url = (os.environ.get("JEEVAN_TEST_DATABASE_URL") or "").strip()
+os.environ["DATABASE_URL"] = _test_db_url if _test_db_url else "sqlite://"
 
 os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("DEMO_DATA_ENABLED", "false")

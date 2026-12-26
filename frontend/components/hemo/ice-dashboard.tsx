@@ -31,6 +31,45 @@ import { ICUS, distanceKm, USER_LOCATION } from '@/lib/hemo-data'
 import { LanguageSwitcher } from './language-switcher'
 import { useGrid } from './grid-store'
 import { useLanguage } from '@/lib/i18n'
+import { loadSavedAuth } from '@/lib/hemo-auth'
+
+interface SavedTransfusionSchedule {
+  id: string
+  booking_code: string
+  hospital_id: string | null
+  hospital_name: string
+  blood_group: string | null
+  component: string
+  clinical_indication: string
+  urgency_mode: string
+  scheduled_date: string
+  time_slot: string
+  units_requested: number
+  status: string
+  linked_expiry_schedule_id: string | null
+  storage_note: string
+  notes: string | null
+  persisted: boolean
+  created_at: string
+  updated_at: string
+}
+
+const ICE_SESSION_KEY = 'jeevan_ice_client_session_id'
+const QUICK_DAYS = [3, 7, 10, 14, 18, 21, 24, 28]
+
+function getOrCreateIceSessionId(): string {
+  if (typeof window === 'undefined') return ''
+  let sid = localStorage.getItem(ICE_SESSION_KEY)
+  if (!sid || sid.length < 8) {
+    const raw =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `ice-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    sid = raw.slice(0, 64)
+    localStorage.setItem(ICE_SESSION_KEY, sid)
+  }
+  return sid
+}
 
 export interface EsiTriageResult {
   level: 1 | 2 | 3 | 4 | 5
@@ -236,7 +275,7 @@ export function ruleBasedEsiTriage(symptoms: string): EsiTriageResult {
 export function IceDashboard() {
   const tIce = useTranslations('ICE')
   const tCommon = useTranslations('Common')
-  const { openNccAlert, notify, setTab } = useGrid()
+  const { openNccAlert, notify, setTab, currentUser } = useGrid()
   const { locale } = useLanguage()
 
   const [sosActive, setSosActive] = useState(false)
@@ -257,24 +296,92 @@ export function IceDashboard() {
   const [selectedHospitalId, setSelectedHospitalId] = useState<string>('icu-rggh')
 
   // 4-Month Schedule State: generate 4 upcoming calendar months dynamically
-  const now = new Date()
+  const todayRef = React.useMemo(() => {
+    const d = new Date()
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate())
+  }, [])
   const fourMonths = React.useMemo(() => {
     return Array.from({ length: 4 }).map((_, i) => {
-      const d = new Date(now.getFullYear(), now.getMonth() + i, 1)
+      const d = new Date(todayRef.getFullYear(), todayRef.getMonth() + i, 1)
       return {
         monthIndex: i,
+        monthNumber: d.getMonth(),
         monthName: d.toLocaleDateString('en-US', { month: 'short' }),
         fullMonth: d.toLocaleDateString('en-US', { month: 'long' }),
         year: d.getFullYear(),
         daysCount: new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(),
       }
     })
-  }, [])
+  }, [todayRef])
 
-  const [selectedMonthIdx, setSelectedMonthIdx] = useState<number>(0)
-  const [selectedDay, setSelectedDay] = useState<number>(14)
+  // Default to the first valid future day in Month 0 (or Month 1 if late in the month)
+  const initialSelection = React.useMemo(() => {
+    const firstValidInCurrent = QUICK_DAYS.find((d) => d >= todayRef.getDate() && d <= fourMonths[0].daysCount)
+    if (firstValidInCurrent) return { monthIdx: 0, day: firstValidInCurrent }
+    return { monthIdx: 1, day: 14 }
+  }, [todayRef, fourMonths])
+
+  const [selectedMonthIdx, setSelectedMonthIdx] = useState<number>(initialSelection.monthIdx)
+  const [selectedDay, setSelectedDay] = useState<number>(initialSelection.day)
   const [selectedTimeSlot, setSelectedTimeSlot] = useState<string>('11:45 AM')
-  const [scheduleSuccess, setScheduleSuccess] = useState<boolean>(false)
+  const [isSavingSchedule, setIsSavingSchedule] = useState<boolean>(false)
+  const [isLoadingSchedules, setIsLoadingSchedules] = useState<boolean>(false)
+  const [scheduleError, setScheduleError] = useState<string | null>(null)
+  const [confirmedSchedule, setConfirmedSchedule] = useState<SavedTransfusionSchedule | null>(null)
+  const [savedSchedules, setSavedSchedules] = useState<SavedTransfusionSchedule[]>([])
+  const [cancellingCode, setCancellingCode] = useState<string | null>(null)
+
+  const getAuthToken = () => {
+    const saved = loadSavedAuth()
+    return currentUser?.token || currentUser?.access_token || saved?.user?.token || saved?.user?.access_token || ''
+  }
+
+  const formatIsoDate = (monthIdx: number, day: number) => {
+    const m = fourMonths[monthIdx]
+    const clampedDay = Math.min(day, m.daysCount)
+    const mm = String(m.monthNumber + 1).padStart(2, '0')
+    const dd = String(clampedDay).padStart(2, '0')
+    return `${m.year}-${mm}-${dd}`
+  }
+
+  const isDayDisabled = (monthIdx: number, day: number) => {
+    const m = fourMonths[monthIdx]
+    if (day > m.daysCount) return true
+    if (monthIdx === 0 && day < todayRef.getDate()) return true
+    return false
+  }
+
+  // Retrieve permanently saved schedules from backend database on mount / reload
+  const loadSavedSchedulesFromDb = React.useCallback(async () => {
+    const sid = getOrCreateIceSessionId()
+    const token = getAuthToken()
+    if (!sid && !token) return
+    setIsLoadingSchedules(true)
+    try {
+      const qs = sid ? `?client_session_id=${encodeURIComponent(sid)}` : ''
+      const res = await fetch(`/api/schedules/transfusion${qs}`, {
+        method: 'GET',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        setScheduleError(err.detail || `Could not load saved schedules (HTTP ${res.status}).`)
+        return
+      }
+      const data = await res.json()
+      if (Array.isArray(data?.schedules)) {
+        setSavedSchedules(data.schedules)
+      }
+    } catch {
+      setScheduleError('Unable to reach server to load saved schedules.')
+    } finally {
+      setIsLoadingSchedules(false)
+    }
+  }, [currentUser?.token, currentUser?.access_token])
+
+  useEffect(() => {
+    loadSavedSchedulesFromDb()
+  }, [loadSavedSchedulesFromDb])
 
   // Language mapping supporting en-IN, ml-IN, ta-IN, hi-IN
   const SPEECH_LANG_MAP: Record<string, string> = {
@@ -295,14 +402,101 @@ export function IceDashboard() {
     }
   }, [])
 
-  const handleConfirmSchedule = () => {
-    const m = fourMonths[selectedMonthIdx]
+  const handleConfirmSchedule = async () => {
     const hosp = ICUS.find((h) => h.id === selectedHospitalId) || ICUS[0]
-    setScheduleSuccess(true)
-    notify(
-      `✅ Transfusion successfully scheduled for ${selectedDay} ${m.fullMonth} ${m.year} at ${selectedTimeSlot} at ${hosp.name}!`,
-      'success'
-    )
+    if (isDayDisabled(selectedMonthIdx, selectedDay)) {
+      const msg = 'Please select a valid future date within the next 4 months.'
+      setScheduleError(msg)
+      notify(msg, 'error')
+      return
+    }
+
+    const scheduledDate = formatIsoDate(selectedMonthIdx, selectedDay)
+    const sid = getOrCreateIceSessionId()
+    const token = getAuthToken()
+
+    setIsSavingSchedule(true)
+    setScheduleError(null)
+    setConfirmedSchedule(null)
+
+    try {
+      const res = await fetch('/api/schedules/transfusion', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          hospital_id: hosp.id,
+          hospital_name: hosp.name,
+          component: componentType,
+          clinical_indication: clinicalDiagnosis,
+          urgency_mode: urgencyMode,
+          scheduled_date: scheduledDate,
+          time_slot: selectedTimeSlot,
+          units_requested: 1,
+          client_session_id: sid || undefined,
+        }),
+      })
+
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !data.persisted || !data.booking_code) {
+        const errDetail =
+          data?.detail ||
+          (res.status === 429
+            ? 'Too many scheduling requests. Please wait a moment and try again.'
+            : `Failed to save schedule (HTTP ${res.status}).`)
+        setScheduleError(errDetail)
+        notify(errDetail, 'error')
+        return
+      }
+
+      // Show success ONLY after confirmed database persistence
+      const savedItem = data as SavedTransfusionSchedule
+      setConfirmedSchedule(savedItem)
+      setSavedSchedules((prev) => [savedItem, ...prev.filter((s) => s.id !== savedItem.id)])
+      notify(
+        `✅ Saved (${savedItem.booking_code}) for ${savedItem.scheduled_date} at ${savedItem.time_slot} at ${savedItem.hospital_name}!`,
+        'success'
+      )
+    } catch {
+      const msg = 'Network error: could not save schedule to the database. Please try again.'
+      setScheduleError(msg)
+      notify(msg, 'error')
+    } finally {
+      setIsSavingSchedule(false)
+    }
+  }
+
+  const handleCancelSchedule = async (bookingCode: string) => {
+    const sid = getOrCreateIceSessionId()
+    const token = getAuthToken()
+    setCancellingCode(bookingCode)
+    setScheduleError(null)
+    try {
+      const qs = sid ? `?client_session_id=${encodeURIComponent(sid)}` : ''
+      const res = await fetch(`/api/schedules/transfusion/${encodeURIComponent(bookingCode)}/cancel${qs}`, {
+        method: 'PATCH',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        const errDetail = data?.detail || `Could not cancel schedule (HTTP ${res.status}).`
+        setScheduleError(errDetail)
+        notify(errDetail, 'error')
+        return
+      }
+      setSavedSchedules((prev) => prev.filter((s) => s.booking_code !== bookingCode))
+      if (confirmedSchedule?.booking_code === bookingCode) {
+        setConfirmedSchedule(null)
+      }
+      notify(`Schedule ${bookingCode} cancelled.`, 'info')
+    } catch {
+      setScheduleError('Network error: could not cancel schedule.')
+      notify('Network error: could not cancel schedule.', 'error')
+    } finally {
+      setCancellingCode(null)
+    }
   }
 
   const handleSos = () => {
@@ -520,7 +714,8 @@ export function IceDashboard() {
                   type="button"
                   onClick={() => {
                     setUrgencyMode('immediate')
-                    setScheduleSuccess(false)
+                    setConfirmedSchedule(null)
+                    setScheduleError(null)
                   }}
                   className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
                     urgencyMode === 'immediate'
@@ -545,7 +740,8 @@ export function IceDashboard() {
                   type="button"
                   onClick={() => {
                     setUrgencyMode('urgent')
-                    setScheduleSuccess(false)
+                    setConfirmedSchedule(null)
+                    setScheduleError(null)
                   }}
                   className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
                     urgencyMode === 'urgent'
@@ -570,7 +766,8 @@ export function IceDashboard() {
                   type="button"
                   onClick={() => {
                     setUrgencyMode('schedule')
-                    setScheduleSuccess(false)
+                    setConfirmedSchedule(null)
+                    setScheduleError(null)
                   }}
                   className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
                     urgencyMode === 'schedule'
@@ -623,7 +820,12 @@ export function IceDashboard() {
                           type="button"
                           onClick={() => {
                             setSelectedMonthIdx(idx)
-                            setScheduleSuccess(false)
+                            if (isDayDisabled(idx, selectedDay)) {
+                              const nextValid = QUICK_DAYS.find((d) => !isDayDisabled(idx, d))
+                              if (nextValid) setSelectedDay(nextValid)
+                            }
+                            setConfirmedSchedule(null)
+                            setScheduleError(null)
                           }}
                           className={`flex flex-col items-center justify-center p-2 rounded-xl border text-center transition-all cursor-pointer ${
                             isSelected
@@ -649,22 +851,27 @@ export function IceDashboard() {
                       Day {selectedDay}
                     </span>
                   </div>
-                  {/* Quick Select Days + Day Chips */}
+                  {/* Quick Select Days + Day Chips (past dates disabled) */}
                   <div className="grid grid-cols-6 gap-1.5 text-xs font-bold">
-                    {[3, 7, 10, 14, 18, 21, 24, 28].map((day) => {
-                      const isSelected = selectedDay === day
+                    {QUICK_DAYS.map((day) => {
+                      const disabled = isDayDisabled(selectedMonthIdx, day)
+                      const isSelected = selectedDay === day && !disabled
                       return (
                         <button
                           key={day}
                           type="button"
+                          disabled={disabled}
                           onClick={() => {
                             setSelectedDay(day)
-                            setScheduleSuccess(false)
+                            setConfirmedSchedule(null)
+                            setScheduleError(null)
                           }}
-                          className={`py-2 rounded-xl border text-center transition-all cursor-pointer ${
-                            isSelected
-                              ? 'border-coral bg-coral text-white font-extrabold shadow-xs'
-                              : 'border-border bg-muted/30 hover:bg-muted text-foreground'
+                          className={`py-2 rounded-xl border text-center transition-all ${
+                            disabled
+                              ? 'border-border/50 bg-muted/20 text-muted-foreground/40 cursor-not-allowed line-through'
+                              : isSelected
+                              ? 'border-coral bg-coral text-white font-extrabold shadow-xs cursor-pointer'
+                              : 'border-border bg-muted/30 hover:bg-muted text-foreground cursor-pointer'
                           }`}
                         >
                           {day}th
@@ -694,7 +901,8 @@ export function IceDashboard() {
                           type="button"
                           onClick={() => {
                             setSelectedTimeSlot(slot.time)
-                            setScheduleSuccess(false)
+                            setConfirmedSchedule(null)
+                            setScheduleError(null)
                           }}
                           className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                             isSelected
@@ -727,19 +935,84 @@ export function IceDashboard() {
                 {/* Confirmation Button */}
                 <button
                   type="button"
+                  disabled={isSavingSchedule || isDayDisabled(selectedMonthIdx, selectedDay)}
                   onClick={handleConfirmSchedule}
-                  className="w-full py-3 rounded-xl bg-coral hover:bg-coral-strong text-white font-black text-xs shadow-md transition-all active:scale-[0.98] cursor-pointer flex items-center justify-center gap-1.5"
+                  className="w-full py-3 rounded-xl bg-coral hover:bg-coral-strong disabled:opacity-60 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition-all active:scale-[0.98] cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <Check className="size-4" />
-                  <span>Confirm 4-Month Advance Transfusion Schedule</span>
+                  {isSavingSchedule ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Check className="size-4" />
+                  )}
+                  <span>
+                    {isSavingSchedule
+                      ? 'Saving Schedule to Database...'
+                      : 'Confirm 4-Month Advance Transfusion Schedule'}
+                  </span>
                 </button>
 
-                {scheduleSuccess && (
-                  <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-800 dark:text-emerald-200 text-xs font-bold flex items-center gap-2">
-                    <CheckCircle2 className="size-4 text-emerald-600 shrink-0" />
-                    <span>
-                      Confirmed: Appointment locked for {selectedDay} {fourMonths[selectedMonthIdx].fullMonth} {fourMonths[selectedMonthIdx].year} at {selectedTimeSlot}!
-                    </span>
+                {scheduleError && (
+                  <div
+                    role="alert"
+                    className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300 text-xs font-semibold flex items-start gap-2"
+                  >
+                    <AlertCircle className="size-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>{scheduleError}</span>
+                  </div>
+                )}
+
+                {confirmedSchedule && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-800 dark:text-emerald-200 text-xs font-bold flex items-start gap-2">
+                    <CheckCircle2 className="size-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <span className="block">
+                        Confirmed &amp; Saved ({confirmedSchedule.booking_code}): {confirmedSchedule.scheduled_date} at {confirmedSchedule.time_slot}
+                      </span>
+                      <span className="block text-[10px] font-medium opacity-90">
+                        {confirmedSchedule.hospital_name} · {confirmedSchedule.storage_note}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Persisted Schedules Loaded From Database */}
+                {(isLoadingSchedules || savedSchedules.length > 0) && (
+                  <div className="pt-2 border-t border-border/70 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-black uppercase tracking-wide text-muted-foreground">
+                        Saved Appointments (Database)
+                      </span>
+                      {isLoadingSchedules && <Loader2 className="size-3 animate-spin text-coral" />}
+                    </div>
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto no-scrollbar">
+                      {savedSchedules.map((s) => (
+                        <div
+                          key={s.id}
+                          className="rounded-xl border border-border bg-muted/30 p-2.5 text-[11px] flex items-start justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-black text-coral">{s.booking_code}</span>
+                              <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                {s.status}
+                              </span>
+                            </div>
+                            <p className="font-bold text-foreground mt-0.5">
+                              {s.scheduled_date} · {s.time_slot} · {s.component}
+                            </p>
+                            <p className="text-[10px] text-muted-foreground truncate">{s.hospital_name}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={cancellingCode === s.booking_code}
+                            onClick={() => handleCancelSchedule(s.booking_code)}
+                            className="text-[10px] font-bold text-red-600 hover:underline shrink-0 disabled:opacity-50 cursor-pointer"
+                          >
+                            {cancellingCode === s.booking_code ? '...' : 'Cancel'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </section>

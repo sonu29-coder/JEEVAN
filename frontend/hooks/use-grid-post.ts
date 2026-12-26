@@ -17,10 +17,10 @@ export function useGridPost<TBody, TResponse>(path: string) {
           currentUser?.token ||
           currentUser?.access_token ||
           CREDENTIALS[session]?.token ||
-          'HOSP-9042'
+          ''
         const res = await postToGrid<TResponse>(path, body, simulate, {
           token: authToken,
-          authorized: canCallRoute(session, path),
+          authorized: Boolean(authToken) && canCallRoute(session, path),
         })
         if (res.status === 403) {
           showForbidden({ path, required: ROUTE_PERMISSIONS[path] ?? null, session })

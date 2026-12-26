@@ -11,6 +11,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -287,6 +288,12 @@ class DeliveryRecord(Base):
     cold_chain_temp: Mapped[float] = mapped_column(Float, nullable=False, default=3.8)
     pickup_otp: Mapped[str | None] = mapped_column(String(10), nullable=True)
     delivery_otp: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    pickup_otp_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    delivery_otp_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failed_otp_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    stock_id: Mapped[str | None] = mapped_column(String(40), index=True, nullable=True)
+    cusum_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cold_chain_alert: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     picked_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     dispatch_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     arrival_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -294,10 +301,33 @@ class DeliveryRecord(Base):
     proof_of_handover_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
     exception_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True
+    )
     synthetic: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     source_facility_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     destination_facility_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     data_source: Mapped[str | None] = mapped_column(String(80), default="SYNTHETIC_CHENNAI_DEMO", nullable=True)
+
+
+class DeliveryTelemetry(Base):
+    """Persisted cold-chain temperature & transit telemetry stream for CUSUM anomaly detection."""
+    __tablename__ = "delivery_telemetry"
+    __table_args__ = (
+        Index("ix_delivery_telemetry_delivery_time", "delivery_id", "recorded_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    delivery_id: Mapped[str] = mapped_column(
+        ForeignKey("delivery_records.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    temperature_c: Mapped[float] = mapped_column(Float, nullable=False)
+    speed_kmh: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cusum_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    is_anomaly: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True, nullable=False)
 
 
 class RevokedToken(Base):
@@ -347,4 +377,115 @@ class ExpirySchedule(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class ScheduledTransfusion(Base):
+    """Durable ICE 4-Month Advance Transfusion Scheduler bookings."""
+    __tablename__ = "scheduled_transfusions"
+    __table_args__ = (
+        CheckConstraint(
+            "units_requested >= 1 AND units_requested <= 20",
+            name="ck_scheduled_transfusions_units_range",
+        ),
+        CheckConstraint(
+            "status IN ('scheduled', 'confirmed', 'crossmatch_pending', 'fulfilled', 'cancelled')",
+            name="ck_scheduled_transfusions_status",
+        ),
+        Index("ix_sched_trans_hosp_date_status", "hospital_id", "scheduled_date", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    booking_code: Mapped[str] = mapped_column(String(40), unique=True, index=True, nullable=False)
+    client_session_id: Mapped[str | None] = mapped_column(String(80), index=True, nullable=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    hospital_id: Mapped[str | None] = mapped_column(
+        ForeignKey("hospitals.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    hospital_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    blood_group: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    component: Mapped[str] = mapped_column(String(40), nullable=False)
+    clinical_indication: Mapped[str] = mapped_column(String(80), nullable=False)
+    urgency_mode: Mapped[str] = mapped_column(String(24), default="schedule", nullable=False)
+    scheduled_date: Mapped[date] = mapped_column(Date, index=True, nullable=False)
+    time_slot: Mapped[str] = mapped_column(String(20), nullable=False)
+    units_requested: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="scheduled", index=True, nullable=False)
+    linked_expiry_schedule_id: Mapped[str | None] = mapped_column(
+        ForeignKey("expiry_schedules.id", ondelete="SET NULL"), nullable=True
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class DonorPledge(Base):
+    """Durable donor response/pledge linked to a BloodRequest and Donor."""
+    __tablename__ = "donor_pledges"
+    __table_args__ = (
+        UniqueConstraint("request_id", "donor_id", name="uq_donor_pledges_request_donor"),
+        CheckConstraint(
+            "status IN ('pledged', 'declined', 'cancelled', 'arrived', 'completed')",
+            name="ck_donor_pledges_status",
+        ),
+        Index("ix_donor_pledges_request_status", "request_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    request_id: Mapped[str] = mapped_column(
+        ForeignKey("blood_requests.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    donor_id: Mapped[str] = mapped_column(
+        ForeignKey("donors.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    alert_id: Mapped[str | None] = mapped_column(
+        ForeignKey("donor_alerts.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(24), default="pledged", index=True, nullable=False)
+    response_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pledged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class InventoryPriority(Base):
+    """Durable FEFO clinical priority flag for an expiring inventory unit."""
+    __tablename__ = "inventory_priorities"
+
+    inventory_id: Mapped[str] = mapped_column(
+        ForeignKey("inventory.id", ondelete="CASCADE"), primary_key=True
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="FEFO Surgical Queue Priority")
+    clinical_case: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class InventoryTransfer(Base):
+    """Durable inter-hospital transfer / redistribution record for near-expiry stock."""
+    __tablename__ = "inventory_transfers"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    dispatch_code: Mapped[str] = mapped_column(String(40), unique=True, index=True, nullable=False)
+    inventory_id: Mapped[str] = mapped_column(
+        ForeignKey("inventory.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    target_bank_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    target_bank_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    courier_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="initiated", index=True, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
 

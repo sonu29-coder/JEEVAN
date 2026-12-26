@@ -231,6 +231,7 @@ class ICUHospitalBloodRequest(APIModel):
     eta_minutes: Optional[int] = None
     component: Optional[str] = "PRBC"
     icu_id: Optional[str] = "icu-elite"
+    pledged_count: int = 0
 
 
 class ReservePayload(APIModel):
@@ -312,6 +313,34 @@ class DispatchDeliveryItem(APIModel):
     locked_until: Optional[int] = None
     cold_chain_alert: Optional[bool] = Field(default=False, description="CUSUM cold-chain anomaly alarm (S_t > h)")
     cusum_score: Optional[float] = Field(default=0.0, description="Cumulative CUSUM statistic S_t")
+    temperature_readings: Optional[List[float]] = None
+    pickup_name: Optional[str] = None
+    destination_name: Optional[str] = None
+    units: Optional[int] = 1
+    persisted: bool = True
+    created_at: Optional[datetime] = None
+
+
+class DispatchFastCreateRequest(APIModel):
+    blood_group: Optional[str] = Field(default="O-", max_length=10)
+    component_type: Optional[str] = Field(default="PRBC", max_length=40)
+    bank_id: Optional[str] = Field(default="bank-ima", max_length=40)
+    icu_id: Optional[str] = Field(default="icu-rggh", max_length=40)
+    stock_id: Optional[str] = Field(default=None, max_length=40)
+    lock_id: Optional[str] = Field(default=None, max_length=40)
+    request_id: Optional[str] = Field(default=None, max_length=40)
+    units: int = Field(default=1, ge=1, le=50)
+    cold_chain_temp: float = Field(default=3.8, ge=-30.0, le=50.0)
+
+
+class DispatchStatusUpdateRequest(APIModel):
+    status: Optional[str] = Field(default=None, max_length=30)
+    cold_chain_temp: Optional[float] = Field(default=None, ge=-30.0, le=50.0)
+    temperature_readings: Optional[Union[List[float], float]] = None
+    speed_kmh: Optional[float] = Field(default=None, ge=0.0, le=200.0)
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    exception_notes: Optional[str] = Field(default=None, max_length=500)
 
 
 # ==========================================
@@ -499,4 +528,119 @@ class RareBloodCompatibilityResponse(APIModel):
     total_matching_donors: int
     prioritized_matches: list[RareBloodMatchItem]
     decision_support_notice: str
+
+
+# ==========================================
+# 9. ICE 4-Month Advance Transfusion Scheduler
+# ==========================================
+
+class TransfusionScheduleCreate(APIModel):
+    hospital_id: str = Field(min_length=2, max_length=40, description="Target Chennai hospital ID")
+    hospital_name: Optional[str] = Field(default=None, max_length=240)
+    component: Literal["PRBC", "Platelets", "Plasma", "FFP", "Whole Blood", "Cryoprecipitate"]
+    clinical_indication: str = Field(min_length=2, max_length=80)
+    urgency_mode: Literal["immediate", "urgent", "schedule"] = "schedule"
+    blood_group: Optional[str] = Field(default=None, max_length=20)
+    scheduled_date: str = Field(description="ISO format YYYY-MM-DD (today through +4 calendar months)")
+    time_slot: Literal["08:30 AM", "11:45 AM", "02:30 PM", "05:15 PM"]
+    units_requested: int = Field(default=1, ge=1, le=20)
+    client_session_id: Optional[str] = Field(default=None, min_length=8, max_length=80)
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class TransfusionScheduleItem(APIModel):
+    id: str
+    booking_code: str
+    hospital_id: Optional[str] = None
+    hospital_name: str
+    blood_group: Optional[str] = None
+    component: str
+    clinical_indication: str
+    urgency_mode: str
+    scheduled_date: str
+    time_slot: str
+    units_requested: int
+    status: str
+    linked_expiry_schedule_id: Optional[str] = None
+    storage_note: str
+    notes: Optional[str] = None
+    persisted: bool = True
+    created_at: datetime
+    updated_at: datetime
+
+
+class TransfusionScheduleListResponse(APIModel):
+    count: int
+    schedules: list[TransfusionScheduleItem]
+
+
+# ==========================================
+# 10. Donor Pledge & Real-Time Feed Schemas
+# ==========================================
+
+class DonorProfileMeResponse(APIModel):
+    donor_id: str
+    donor_code: str
+    name: str
+    blood_group: str
+    email: Optional[str] = None
+    latitude: float
+    longitude: float
+    last_donation_date: Optional[str] = None
+    last_donated_days: int
+    cooldown_active: bool
+    eligible: bool
+    donation_count: int = 0
+    phone_verified: bool = False
+
+
+class DonorPledgeRequest(APIModel):
+    status: Literal["pledged", "declined", "cancelled"] = "pledged"
+    response_note: Optional[str] = Field(default=None, max_length=300)
+    eta_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+
+
+class DonorPledgeItem(APIModel):
+    id: str
+    request_id: str
+    donor_id: str
+    donor_name: str
+    donor_blood_group: str
+    status: str
+    response_note: Optional[str] = None
+    eta_minutes: Optional[int] = None
+    pledged_at: datetime
+    updated_at: datetime
+    total_pledged_count: int = 0
+    persisted: bool = True
+
+
+class DonorFeedRequestItem(APIModel):
+    id: str
+    request_code: str
+    hospital_id: Optional[str] = None
+    hospital_name: str
+    blood_group: str
+    component: str
+    units_required: int
+    urgency: str
+    status: str
+    distance_km: float
+    compatible: bool
+    pledged_count: int = 0
+    my_pledge: Optional[DonorPledgeItem] = None
+    created_at: Optional[datetime] = None
+
+
+class DonorFeedResponse(APIModel):
+    donor: DonorProfileMeResponse
+    count: int
+    requests: list[DonorFeedRequestItem]
+
+
+class RequestPledgeListResponse(APIModel):
+    request_id: str
+    pledged_count: int
+    declined_count: int
+    pledges: list[DonorPledgeItem]
 

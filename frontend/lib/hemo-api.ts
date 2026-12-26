@@ -51,18 +51,13 @@ export async function postToGrid<T>(
     const data = (await res.json().catch(() => null)) as T | null
     return { ok: res.ok, status: res.status, data, simulated: false }
   } catch {
-    // Only fall back to simulated responses outside production to avoid masking outages
-    if (process.env.NODE_ENV === 'production') {
-      return {
-        ok: false,
-        status: 503,
-        data: { detail: 'Backend service is temporarily unreachable. Please retry.' } as unknown as T,
-        simulated: false,
-      }
+    // Always report connectivity failures honestly — never fabricate persisted success
+    return {
+      ok: false,
+      status: 503,
+      data: { detail: 'Backend service is temporarily unreachable. No changes were saved.' } as unknown as T,
+      simulated: false,
     }
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    const sim = simulate()
-    return { ok: sim.status >= 200 && sim.status < 300, status: sim.status, data: sim.data, simulated: true }
   }
 }
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect, useCallback } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
@@ -26,6 +26,7 @@ import {
   BANKS,
   type StockItem,
 } from '@/lib/hemo-data'
+import { loadSavedAuth } from '@/lib/hemo-auth'
 import { useNow } from '@/hooks/use-now'
 import { useGrid } from './grid-store'
 
@@ -51,34 +52,67 @@ export function BloodExpiryScheduler({
   stockItems?: StockItem[]
   className?: string
 }) {
-  const { stock, notify } = useGrid()
+  const { stock, currentUser, notify } = useGrid()
   const now = useNow()
   const items = stockItems || stock
 
-  const [selectedStockId, setSelectedStockId] = useState<string>(items[0]?.id || 's1')
+  const getToken = useCallback((): string | null => {
+    const saved = loadSavedAuth()
+    return (
+      currentUser?.token ||
+      currentUser?.access_token ||
+      saved?.user?.token ||
+      saved?.user?.access_token ||
+      null
+    )
+  }, [currentUser])
+
+  const [selectedStockId, setSelectedStockId] = useState<string>(items[0]?.id || '')
   const [scheduledDateInput, setScheduledDateInput] = useState<string>(() => {
     const d = new Date(Date.now() + 86400000 * 2) // default +2 days
     return d.toISOString().split('T')[0]
   })
   const [procedureType, setProcedureType] = useState<string>('Elective Trauma Surgery')
-  const [scheduledList, setScheduledList] = useState<ScheduledProcedure[]>([
-    {
-      scheduleId: 'SCHED-8801',
-      stockId: 's3',
-      bloodGroup: 'A+',
-      component: 'Platelets',
-      expiryDateStr: new Date(Date.now() + 86400000 * 2).toLocaleDateString(),
-      expiryTimestamp: Date.now() + 86400000 * 2,
-      scheduledDateStr: new Date(Date.now() + 86400000 * 1).toLocaleDateString(),
-      procedureType: 'Emergency Platelet Infusion',
-      remainingMonths: 0.07,
-      maxApprovedMonths: 0.16,
-      maxApprovedDays: 5,
-      isValid: true,
-    },
-  ])
+  const [scheduledList, setScheduledList] = useState<ScheduledProcedure[]>([])
+  const [isSubmitting, setIsSubmitting] = useState(false)
   const [scheduleError, setScheduleError] = useState<string | null>(null)
   const [scheduleSuccess, setScheduleSuccess] = useState<string | null>(null)
+
+  const loadPersistedSchedules = useCallback(async () => {
+    const token = getToken()
+    if (!token) return
+    try {
+      const res = await fetch('/api/expiry/schedules', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      })
+      if (!res.ok) return
+      const rows = await res.json()
+      if (!Array.isArray(rows)) return
+      setScheduledList(
+        rows.map((r: any) => ({
+          scheduleId: r.schedule_id,
+          stockId: r.stock_id,
+          bloodGroup: r.blood_group,
+          component: r.component,
+          expiryDateStr: new Date(r.expiry_date).toLocaleDateString(),
+          expiryTimestamp: new Date(r.expiry_date).getTime(),
+          scheduledDateStr: new Date(r.scheduled_date).toLocaleDateString(),
+          procedureType: r.procedure_type,
+          remainingMonths: Number(r.remaining_storage_months ?? 0),
+          maxApprovedMonths: Number(r.max_approved_storage_months ?? 0),
+          maxApprovedDays: Number(r.max_approved_storage_days ?? 0),
+          isValid: Boolean(r.is_within_clinical_limits),
+        })),
+      )
+    } catch {
+      // Leave current list intact if backend temporarily unreachable
+    }
+  }, [getToken])
+
+  useEffect(() => {
+    loadPersistedSchedules()
+  }, [loadPersistedSchedules])
 
   // Sort and prioritize units by expiry date (FEFO Algorithm)
   const prioritizedUnits = useMemo(() => {
@@ -104,18 +138,26 @@ export function BloodExpiryScheduler({
     return Math.round(Math.max(0, (activeUnit.expiresInDays / 30.44)) * 100) / 100
   }, [activeUnit])
 
-  // Scheduling Algorithm & Safety Limits Validation
-  const handleScheduleUnit = (e: React.FormEvent) => {
+  // Scheduling Algorithm & Safety Limits Validation (persisted to PostgreSQL via backend API)
+  const handleScheduleUnit = async (e: React.FormEvent) => {
     e.preventDefault()
     setScheduleError(null)
     setScheduleSuccess(null)
 
     if (!activeUnit) return
 
+    const token = getToken()
+    if (!token) {
+      const err = 'Please sign in as a hospital or blood bank user to save schedules.'
+      setScheduleError(err)
+      notify(err, 'error')
+      return
+    }
+
     const targetExpiryMs = now + activeUnit.expiresInDays * 86400000
     const chosenDateMs = new Date(scheduledDateInput + 'T23:59:59').getTime()
 
-    // 1. Strict Clinical Safety Validation: NEVER EXCEED CLINICALLY APPROVED EXPIRY DATES
+    // 1. Client-side clinical safety pre-check (backend also enforces strictly)
     if (chosenDateMs > targetExpiryMs) {
       const expiryDateStr = new Date(targetExpiryMs).toLocaleDateString('en-US', {
         month: 'short',
@@ -128,27 +170,55 @@ export function BloodExpiryScheduler({
       return
     }
 
-    // 2. Approved schedule
-    const newSched: ScheduledProcedure = {
-      scheduleId: `SCHED-${Math.random().toString(16).slice(2, 6).toUpperCase()}`,
-      stockId: activeUnit.id,
-      bloodGroup: activeUnit.group,
-      component: activeUnit.component,
-      expiryDateStr: new Date(targetExpiryMs).toLocaleDateString(),
-      expiryTimestamp: targetExpiryMs,
-      scheduledDateStr: new Date(chosenDateMs).toLocaleDateString(),
-      procedureType,
-      remainingMonths: remainingStorageMonths,
-      maxApprovedMonths: limitSpec.maxMonths,
-      maxApprovedDays: limitSpec.maxDays,
-      isValid: true,
-    }
+    // 2. Persist via backend API
+    setIsSubmitting(true)
+    try {
+      const res = await fetch('/api/expiry/schedule', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          stock_id: activeUnit.id,
+          scheduled_date: scheduledDateInput,
+          procedure_type: procedureType,
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        const err = data?.detail || `Could not save schedule (HTTP ${res.status}).`
+        setScheduleError(err)
+        notify(err, 'error')
+        return
+      }
 
-    setScheduledList((prev) => [newSched, ...prev])
-    setScheduleSuccess(
-      `Unit ${activeUnit.group} (${activeUnit.component}) successfully scheduled for ${newSched.scheduledDateStr} within approved storage limits (${remainingStorageMonths} mo remaining).`,
-    )
-    notify(`Procedure scheduled within safe clinical storage limits!`, 'success')
+      const newSched: ScheduledProcedure = {
+        scheduleId: data.schedule_id,
+        stockId: data.stock_id,
+        bloodGroup: data.blood_group,
+        component: data.component,
+        expiryDateStr: new Date(data.expiry_date).toLocaleDateString(),
+        expiryTimestamp: new Date(data.expiry_date).getTime(),
+        scheduledDateStr: new Date(data.scheduled_date).toLocaleDateString(),
+        procedureType: data.procedure_type,
+        remainingMonths: Number(data.remaining_storage_months ?? remainingStorageMonths),
+        maxApprovedMonths: Number(data.max_approved_storage_months ?? limitSpec.maxMonths),
+        maxApprovedDays: Number(data.max_approved_storage_days ?? limitSpec.maxDays),
+        isValid: Boolean(data.is_within_clinical_limits),
+      }
+      setScheduledList((prev) => [newSched, ...prev])
+      setScheduleSuccess(
+        `Unit ${newSched.bloodGroup} (${newSched.component}) saved as ${newSched.scheduleId} for ${newSched.scheduledDateStr} within approved storage limits (${newSched.remainingMonths} mo remaining).`,
+      )
+      notify(`Procedure ${newSched.scheduleId} persisted to database!`, 'success')
+    } catch {
+      const err = 'Network error saving schedule. No record was created.'
+      setScheduleError(err)
+      notify(err, 'error')
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   return (

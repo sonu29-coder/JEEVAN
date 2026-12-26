@@ -19,6 +19,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.auth import (
@@ -56,14 +57,20 @@ from backend.models import (
     BloodBank,
     BloodMatch,
     BloodRequest,
+    DeliveryRecord,
+    DeliveryTelemetry,
     Donor,
     DonorAlert,
+    DonorPledge,
     ExpirySchedule,
     Hospital,
     Inventory,
+    InventoryPriority,
+    InventoryTransfer,
     PhoneVerification,
     Reservation,
     RevokedToken,
+    ScheduledTransfusion,
     StockLock,
     User,
     utc_now,
@@ -83,10 +90,18 @@ from backend.gemini_service import (
 from backend.schemas import (
     Coordinate,
     DispatchDeliveryItem,
+    DispatchFastCreateRequest,
     DispatchPayload,
     DispatchResponse,
+    DispatchStatusUpdateRequest,
     DonorManagementItem,
     DonorProfileUpdate,
+    DonorProfileMeResponse,
+    DonorPledgeRequest,
+    DonorPledgeItem,
+    DonorFeedRequestItem,
+    DonorFeedResponse,
+    RequestPledgeListResponse,
     ICUHospitalBloodRequest,
     InventoryCreate,
     InventoryItemResponse,
@@ -121,6 +136,9 @@ from backend.schemas import (
     ExpiryScheduleResponse,
     RareBloodMatchItem,
     RareBloodCompatibilityResponse,
+    TransfusionScheduleCreate,
+    TransfusionScheduleItem,
+    TransfusionScheduleListResponse,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -188,6 +206,9 @@ def get_session():
     session = SessionLocal()
     try:
         yield session
+    except SQLAlchemyError:
+        session.rollback()
+        raise
     finally:
         session.close()
 
@@ -441,6 +462,25 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+async def _handle_db_connection_error(_request: Request, exc: Exception):
+    logger.error("Database connectivity error (%s); suppressing raw DSN/details from client.", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Database service is temporarily unavailable. Please try again shortly."},
+    )
+
+
+@app.exception_handler(IntegrityError)
+async def _handle_db_integrity_error(_request: Request, exc: IntegrityError):
+    logger.warning("Database integrity constraint violation (%s).", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"detail": "A database constraint conflict occurred (duplicate record or invalid reference)."},
+    )
+
+
 def get_cors_origins() -> list[str]:
     origins = {
         "http://localhost:3000",
@@ -479,6 +519,7 @@ _rl_register = make_rate_limit_dependency("auth-register", limit=15, window_seco
 _rl_google = make_rate_limit_dependency("auth-google", limit=20, window_seconds=60, message="Too many Google sign-in attempts. Please wait a minute.")
 _rl_send_otp = make_rate_limit_dependency("auth-send-otp", limit=20, window_seconds=60, message="Too many OTP requests. Please wait a minute.")
 _rl_verify_otp = make_rate_limit_dependency("verify-otp", limit=30, window_seconds=60, message="Too many verification attempts. Please wait a minute.")
+_rl_schedule = make_rate_limit_dependency("transfusion-schedule", limit=30, window_seconds=60, message="Too many scheduling requests. Please wait a moment.")
 
 router = APIRouter(
     prefix="/api",
@@ -808,6 +849,7 @@ def update_inventory(
     inventory_id: str,
     body: InventoryUpdate,
     session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
 ):
     """
     Updates stock units, status, or expiry date with row locking and audit logging.
@@ -844,6 +886,7 @@ def update_inventory(
             "inventory",
             item.id,
             ", ".join(changes),
+            user_id=user.user_id,
         )
         session.commit()
 
@@ -1336,7 +1379,16 @@ def get_blood_expiry_radar(
                 )
             )
 
-        priority_info = PRIORITIZED_UNITS.get(inv.id)
+        db_priority = session.get(InventoryPriority, inv.id)
+        priority_info = (
+            {
+                "reason": db_priority.reason,
+                "case": db_priority.clinical_case,
+                "timestamp": db_priority.updated_at.isoformat(),
+            }
+            if db_priority
+            else PRIORITIZED_UNITS.get(inv.id)
+        )
 
         items.append(
             ExpiryRadarItem(
@@ -1453,34 +1505,59 @@ def prioritize_inventory_unit(
     inventory_id: str,
     body: PrioritizeUnitRequest,
     session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
 ):
     """
-    Clinically prioritizes an expiring blood unit for the next surgical or emergency procedure according to FEFO rules.
+    Clinically prioritizes an expiring blood unit for the next surgical or emergency procedure
+    according to FEFO rules and persists the priority flag durably in SQL.
     """
     inv = session.get(Inventory, inventory_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Inventory item not found")
 
-    PRIORITIZED_UNITS[inventory_id] = {
-        "reason": body.reason or "FEFO Surgical Queue Priority",
-        "case": body.clinical_case,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+    now = utc_now()
+    reason = (body.reason or "FEFO Surgical Queue Priority").strip()
+    existing = session.get(InventoryPriority, inventory_id)
+    if existing:
+        existing.reason = reason
+        existing.clinical_case = body.clinical_case
+        existing.created_by = user.user_id
+        existing.updated_at = now
+        rec = existing
+    else:
+        rec = InventoryPriority(
+            inventory_id=inventory_id,
+            reason=reason,
+            clinical_case=body.clinical_case,
+            created_by=user.user_id,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(rec)
+
+    priority_payload = {
+        "reason": rec.reason,
+        "case": rec.clinical_case,
+        "timestamp": now.isoformat(),
     }
+    PRIORITIZED_UNITS[inventory_id] = priority_payload
 
     audit(
         session,
         "PRIORITIZE_EXPIRY_UNIT",
         "inventory",
         inventory_id,
-        f"Prioritized unit {inv.blood_group} ({inv.component}) for {body.clinical_case}: {body.reason}",
+        f"Prioritized unit {inv.blood_group} ({inv.component}) for {body.clinical_case}: {reason}",
+        user_id=user.user_id,
     )
     session.commit()
 
     return {
         "success": True,
+        "persisted": True,
         "inventory_id": inventory_id,
         "message": f"Unit {inv.blood_group} {inv.component} prioritized under FEFO clinical protocol.",
-        "priority": PRIORITIZED_UNITS[inventory_id],
+        "priority": priority_payload,
     }
 
 
@@ -1489,9 +1566,10 @@ def redistribute_inventory_unit(
     inventory_id: str,
     body: RedistributeUnitRequest,
     session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
 ):
     """
-    Initiates inter-hospital transfer recommendation/dispatch for an approaching-expiry blood unit to prevent discard.
+    Initiates and persists an inter-hospital transfer record for an approaching-expiry blood unit.
     """
     inv = session.get(Inventory, inventory_id)
     if not inv:
@@ -1500,12 +1578,26 @@ def redistribute_inventory_unit(
     target_bank = session.get(BloodBank, body.target_bank_id)
     target_name = target_bank.name if target_bank else "Designated Medical Center"
 
+    now = utc_now()
     dispatch_code = f"TRF-{uuid4().hex[:6].upper()}"
+    transfer = InventoryTransfer(
+        id=str(uuid4()),
+        dispatch_code=dispatch_code,
+        inventory_id=inventory_id,
+        target_bank_id=body.target_bank_id,
+        target_bank_name=target_name,
+        courier_notes=body.courier_notes,
+        status="initiated",
+        created_by=user.user_id,
+        created_at=now,
+    )
+    session.add(transfer)
+
     REDISTRIBUTED_UNITS[inventory_id] = {
         "dispatch_code": dispatch_code,
         "target_bank_id": body.target_bank_id,
         "target_name": target_name,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": now.isoformat(),
         "notes": body.courier_notes,
     }
 
@@ -1515,11 +1607,13 @@ def redistribute_inventory_unit(
         "inventory",
         inventory_id,
         f"Inter-hospital transfer {dispatch_code} dispatched to {target_name} for near-expiry {inv.blood_group} {inv.component}",
+        user_id=user.user_id,
     )
     session.commit()
 
     return {
         "success": True,
+        "persisted": True,
         "inventory_id": inventory_id,
         "dispatch_code": dispatch_code,
         "target_blood_bank": target_name,
@@ -2285,8 +2379,15 @@ def acknowledge_alert(
         raise HTTPException(status_code=404, detail="Alert not found")
     if alert.status == "acknowledged":
         return {"alert_id": alert.id, "status": alert.status}
+    if normalize_role(user.role) != "ADMIN":
+        caller_donor = _resolve_authenticated_donor(session, user, allow_missing=True)
+        if caller_donor and alert.donor_id != caller_donor.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only acknowledge alerts assigned to your donor profile.",
+            )
     alert.status = "acknowledged"
-    audit(session, "ACKNOWLEDGE_ALERT", "donor_alert", alert.id, "Donor acknowledged alert")
+    audit(session, "ACKNOWLEDGE_ALERT", "donor_alert", alert.id, "Donor acknowledged alert", user_id=user.user_id)
     session.commit()
     return {"alert_id": alert.id, "status": alert.status}
 
@@ -3086,6 +3187,40 @@ def get_clinical_storage_limits():
     }
 
 
+@hemo_router.get("/expiry/schedules")
+def list_expiry_schedules(
+    session: Annotated[Session, Depends(get_session)],
+    _user: Annotated[UserPayload, Depends(require_role(["ICU_HOSPITAL", "BLOOD_BANK", "ADMIN"]))],
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    """Return persisted FEFO blood expiry schedules from SQL."""
+    rows = list(
+        session.scalars(
+            select(ExpirySchedule).order_by(ExpirySchedule.created_at.desc()).limit(limit)
+        )
+    )
+    return [
+        {
+            "schedule_id": r.schedule_code,
+            "stock_id": r.stock_id,
+            "blood_group": r.blood_group,
+            "component": r.component,
+            "expiry_date": r.expiry_date.isoformat(),
+            "scheduled_date": r.scheduled_date.isoformat(),
+            "procedure_type": r.procedure_type,
+            "recipient_hospital": r.recipient_hospital,
+            "fefo_priority_rank": r.fefo_priority_rank,
+            "remaining_storage_months": r.remaining_storage_months,
+            "max_approved_storage_months": r.max_approved_storage_months,
+            "max_approved_storage_days": r.max_approved_storage_days,
+            "is_within_clinical_limits": True,
+            "notes": r.notes,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
 @hemo_router.post("/expiry/schedule", response_model=ExpiryScheduleResponse)
 def schedule_blood_unit(
     body: ExpiryScheduleRequest,
@@ -3099,14 +3234,10 @@ def schedule_blood_unit(
     """
     inv = session.get(Inventory, body.stock_id)
     if not inv:
-        inv = session.scalars(select(Inventory).where(Inventory.id == body.stock_id)).first()
-
-    if not inv:
-        # Check if matching any inventory in DB to support frontend stock IDs
-        inv_alt = session.scalars(select(Inventory).order_by(Inventory.expiry_date.asc())).first()
-        if not inv_alt:
-            raise HTTPException(status_code=404, detail="Blood unit inventory item not found")
-        inv = inv_alt
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Blood unit inventory item '{body.stock_id}' not found.",
+        )
 
     today = date.today()
     try:
@@ -3214,6 +3345,409 @@ def schedule_blood_unit(
             f"({storage_duration_months} months / {days_to_expiry} days remaining before expiry)."
         ),
     )
+
+
+# ---------------------------------------------------------------------
+# ICE 4-Month Advance Transfusion Scheduler (Durable SQL Persistence)
+# ---------------------------------------------------------------------
+
+CHENNAI_HOSPITAL_NAME_MAP: Dict[str, str] = {
+    "icu-rggh": "Rajiv Gandhi Government General Hospital (MMC)",
+    "icu-apollo": "Apollo Hospital, Greams Road",
+    "icu-apollo-greams": "Apollo Hospital, Greams Road",
+    "icu-stanley": "Government Stanley Medical College Hospital",
+    "icu-kmc": "Government Kilpauk Medical College Hospital",
+    "icu-miot": "MIOT International Hospital",
+    "icu-srmc": "Sri Ramachandra Medical Centre (SRMC)",
+    "icu-kauvery": "Kauvery Hospital, Alwarpet",
+    "icu-fortis": "Fortis Malar Hospital, Adyar",
+    "icu-sims": "SIMS Hospital, Vadapalani",
+    "icu-billroth": "Billroth Hospital, Shenoy Nagar",
+    "icu-grh": "Government Royapettah Hospital",
+    "icu-vijaya": "Vijaya Hospital, Vadapalani",
+    "icu-mehta": "Dr. Mehta's Multispecialty Hospital",
+    "icu-mgm": "MGM Healthcare, Aminjikarai",
+    "icu-gleneagles": "Gleneagles Global Health City",
+    "icu-westfort": "Anna Nagar Superspeciality Hospital",
+    "icu-daya": "Porur Emergency Care Centre",
+    "icu-jubilee": "Apollo Greams Trauma ICU",
+    "icu-elite": "Rajiv Gandhi Government General Hospital (MMC)",
+}
+
+ALLOWED_CLINICAL_INDICATIONS = frozenset({
+    "cardio",
+    "trauma",
+    "maternal",
+    "onco",
+    "elective",
+    "hematology",
+    "other",
+})
+
+
+def _add_calendar_months(base: date, months: int) -> date:
+    """Return a date `months` calendar months after `base`, clamping day to month end."""
+    import calendar
+    total_months = (base.month - 1) + months
+    year = base.year + total_months // 12
+    month = (total_months % 12) + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(base.day, last_day))
+
+
+def _resolve_optional_user(
+    auth_header: Optional[HTTPAuthorizationCredentials],
+) -> Optional[UserPayload]:
+    """Best-effort Bearer token resolver for hybrid public/authenticated ICE endpoints."""
+    if not auth_header or not auth_header.credentials:
+        return None
+    token = auth_header.credentials.strip()
+    if not token or is_token_revoked(token):
+        return None
+    if demo_tokens_enabled() and token in FRONTEND_CREDENTIALS:
+        cred = FRONTEND_CREDENTIALS[token]
+        return UserPayload(user_id=cred["user_id"], role=cred["role"], label=cred["label"])
+    try:
+        payload = decode_access_token(token)
+        return UserPayload(
+            user_id=payload.get("user_id") or payload.get("sub", "unknown"),
+            role=normalize_role(payload.get("role", "REGISTERED_DONOR")),
+            label=payload.get("label"),
+            exp=payload.get("exp"),
+        )
+    except HTTPException:
+        return None
+
+
+def _schedule_storage_note(component: str, linked_expiry_id: Optional[str]) -> str:
+    if linked_expiry_id:
+        return "Compatible frozen inventory unit pre-linked within clinically approved 12-month shelf life."
+    if component in {"Plasma", "FFP", "Cryoprecipitate"}:
+        return "Long-shelf-life reserve logged. Bank allocation & cross-match confirmed 24 hours prior."
+    return "Advance appointment locked. Donor mobilization & FEFO cross-match automatically scheduled 24 hours prior."
+
+
+def _serialize_transfusion_schedule(row: ScheduledTransfusion) -> TransfusionScheduleItem:
+    return TransfusionScheduleItem(
+        id=row.id,
+        booking_code=row.booking_code,
+        hospital_id=row.hospital_id,
+        hospital_name=row.hospital_name,
+        blood_group=row.blood_group,
+        component=row.component,
+        clinical_indication=row.clinical_indication,
+        urgency_mode=row.urgency_mode,
+        scheduled_date=row.scheduled_date.isoformat(),
+        time_slot=row.time_slot,
+        units_requested=row.units_requested,
+        status=row.status,
+        linked_expiry_schedule_id=row.linked_expiry_schedule_id,
+        storage_note=_schedule_storage_note(row.component, row.linked_expiry_schedule_id),
+        notes=row.notes,
+        persisted=True,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+@hemo_router.post(
+    "/schedules/transfusion",
+    response_model=TransfusionScheduleItem,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_rl_schedule)],
+)
+def create_transfusion_schedule(
+    body: TransfusionScheduleCreate,
+    session: Annotated[Session, Depends(get_session)],
+    auth_header: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security_scheme)] = None,
+):
+    """
+    Create and permanently store an ICE 4-Month Advance Transfusion Schedule in SQL DB.
+    - Strictly validates scheduled_date is between today and +4 calendar months.
+    - Validates component, time slot, clinical indication, optional blood group, and hospital.
+    - Pre-links compatible long-shelf-life inventory (Plasma/FFP/Cryo) via ExpirySchedule when available.
+    - Prevents duplicate active bookings (409 Conflict) and fails honestly on DB error (503).
+    """
+    user = _resolve_optional_user(auth_header)
+    clean_session_id = (body.client_session_id or "").strip() or None
+    if not user and not clean_session_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A valid client_session_id or authenticated session is required to save your schedule.",
+        )
+
+    # 1. Validate scheduled_date format and 4-month horizon
+    raw_date = body.scheduled_date.strip()
+    try:
+        sched_date = date.fromisoformat(raw_date)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid scheduled_date format. Expected ISO YYYY-MM-DD.",
+        )
+
+    today = date.today()
+    max_date = _add_calendar_months(today, 4)
+    if sched_date < today:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Scheduled date ({sched_date.isoformat()}) cannot be in the past. Please choose today ({today.isoformat()}) or later.",
+        )
+    if sched_date > max_date:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Scheduled date ({sched_date.isoformat()}) exceeds the 4-month advance horizon (latest allowed: {max_date.isoformat()}).",
+        )
+
+    # 2. Validate clinical indication & optional blood group
+    clean_indication = body.clinical_indication.strip().lower()
+    if clean_indication not in ALLOWED_CLINICAL_INDICATIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported clinical_indication '{body.clinical_indication}'. Allowed: {sorted(ALLOWED_CLINICAL_INDICATIONS)}.",
+        )
+
+    clean_bg = body.blood_group.strip().upper() if body.blood_group else None
+    if clean_bg and clean_bg not in BLOOD_GROUPS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported blood_group '{body.blood_group}'.",
+        )
+
+    # 3. Resolve hospital safely against DB or authoritative Chennai map
+    clean_hosp_id = body.hospital_id.strip()
+    db_hospital = session.get(Hospital, clean_hosp_id)
+    if db_hospital:
+        resolved_hosp_id = db_hospital.id
+        resolved_hosp_name = db_hospital.name
+    elif clean_hosp_id in CHENNAI_HOSPITAL_NAME_MAP:
+        mapped_name = CHENNAI_HOSPITAL_NAME_MAP[clean_hosp_id]
+        by_name = session.scalar(select(Hospital).where(func.lower(Hospital.name) == mapped_name.lower()))
+        resolved_hosp_id = by_name.id if by_name else None
+        resolved_hosp_name = mapped_name
+    elif body.hospital_name and len(body.hospital_name.strip()) >= 3:
+        resolved_hosp_id = None
+        resolved_hosp_name = body.hospital_name.strip()
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown hospital_id '{clean_hosp_id}'. Please select a valid Chennai hospital.",
+        )
+
+    # 4. Prevent duplicate active bookings for same owner + hospital + date + slot + component
+    dup_query = select(ScheduledTransfusion).where(
+        ScheduledTransfusion.hospital_name == resolved_hosp_name,
+        ScheduledTransfusion.scheduled_date == sched_date,
+        ScheduledTransfusion.time_slot == body.time_slot,
+        ScheduledTransfusion.component == body.component,
+        ScheduledTransfusion.status != "cancelled",
+    )
+    if user:
+        dup_query = dup_query.where(ScheduledTransfusion.user_id == user.user_id)
+    else:
+        dup_query = dup_query.where(ScheduledTransfusion.client_session_id == clean_session_id)
+
+    duplicate = session.scalar(dup_query)
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You already have an active booking ({duplicate.booking_code}) for {body.component} on {sched_date.isoformat()} at {body.time_slot} at {resolved_hosp_name}.",
+        )
+
+    # 5. Persist atomically (optionally linking compatible long-shelf-life stock)
+    try:
+        linked_expiry_id: Optional[str] = None
+        if body.component in {"Plasma", "FFP", "Cryoprecipitate"}:
+            inv_query = select(Inventory).where(
+                Inventory.status == "available",
+                Inventory.component.in_(equivalent_components(body.component)),
+                Inventory.expiry_date >= sched_date,
+                Inventory.units >= body.units_requested,
+            )
+            if clean_bg:
+                inv_query = inv_query.where(Inventory.blood_group.in_(compatible_groups(clean_bg, body.component)))
+            matching_inv = session.scalar(inv_query.order_by(Inventory.expiry_date.asc()))
+            if matching_inv:
+                exp_row_id = str(uuid4())
+                days_rem = (matching_inv.expiry_date - today).days
+                limit_info = CLINICAL_COMPONENT_STORAGE_LIMITS.get(body.component, CLINICAL_COMPONENT_STORAGE_LIMITS["Plasma"])
+                session.add(
+                    ExpirySchedule(
+                        id=exp_row_id,
+                        schedule_code=f"EXP-{uuid4().hex[:6].upper()}",
+                        stock_id=matching_inv.id,
+                        blood_group=matching_inv.blood_group,
+                        component=matching_inv.component,
+                        expiry_date=matching_inv.expiry_date,
+                        scheduled_date=sched_date,
+                        procedure_type=f"ICE Elective ({clean_indication})",
+                        recipient_hospital=resolved_hosp_name,
+                        fefo_priority_rank=1,
+                        remaining_storage_months=round(max(0.0, days_rem / 30.44), 2),
+                        max_approved_storage_months=limit_info["max_months"],
+                        max_approved_storage_days=limit_info["max_days"],
+                        notes=body.notes,
+                        created_by=user.user_id if user else clean_session_id,
+                    )
+                )
+                session.flush()
+                linked_expiry_id = exp_row_id
+
+        # Ensure user_id FK actually exists in `users` table (demo tokens like HOSP-9042 don't have User rows)
+        persisted_user_id: Optional[str] = None
+        if user and session.get(User, user.user_id) is not None:
+            persisted_user_id = user.user_id
+
+        booking_id = str(uuid4())
+        booking_code = f"SCH-{uuid4().hex[:6].upper()}"
+        row = ScheduledTransfusion(
+            id=booking_id,
+            booking_code=booking_code,
+            client_session_id=clean_session_id,
+            user_id=persisted_user_id,
+            hospital_id=resolved_hosp_id,
+            hospital_name=resolved_hosp_name,
+            blood_group=clean_bg,
+            component=body.component,
+            clinical_indication=clean_indication,
+            urgency_mode=body.urgency_mode,
+            scheduled_date=sched_date,
+            time_slot=body.time_slot,
+            units_requested=body.units_requested,
+            status="scheduled",
+            linked_expiry_schedule_id=linked_expiry_id,
+            notes=body.notes,
+        )
+        session.add(row)
+        audit(
+            session,
+            "CREATE_TRANSFUSION_SCHEDULE",
+            "scheduled_transfusion",
+            booking_id,
+            f"{booking_code}: {body.component} ({clean_indication}) on {sched_date.isoformat()} {body.time_slot} at {resolved_hosp_name}",
+            user_id=user.user_id if user else clean_session_id,
+        )
+        session.commit()
+        session.refresh(row)
+        return _serialize_transfusion_schedule(row)
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Database error saving ScheduledTransfusion")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save transfusion schedule to the database. Please try again.",
+        ) from exc
+
+
+@hemo_router.get("/schedules/transfusion", response_model=TransfusionScheduleListResponse)
+def list_transfusion_schedules(
+    session: Annotated[Session, Depends(get_session)],
+    client_session_id: Optional[str] = Query(default=None, min_length=8, max_length=80),
+    include_cancelled: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    auth_header: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security_scheme)] = None,
+):
+    """
+    Retrieve permanently stored transfusion schedules from the SQL database.
+    - Hospital/Blood Bank/Admin users can view scheduled bookings.
+    - Authenticated users see their own bookings (plus matching client_session_id).
+    - Public /ice citizens must supply their opaque `client_session_id`.
+    """
+    user = _resolve_optional_user(auth_header)
+    clean_sid = client_session_id.strip() if client_session_id else None
+
+    if not user and not clean_sid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide client_session_id or sign in to retrieve saved schedules.",
+        )
+
+    stmt = select(ScheduledTransfusion)
+    if not include_cancelled:
+        stmt = stmt.where(ScheduledTransfusion.status != "cancelled")
+
+    if user and normalize_role(user.role) in {"ADMIN", "ICU_HOSPITAL", "BLOOD_BANK"}:
+        if clean_sid:
+            stmt = stmt.where(ScheduledTransfusion.client_session_id == clean_sid)
+    elif user:
+        if clean_sid:
+            stmt = stmt.where(
+                (ScheduledTransfusion.user_id == user.user_id)
+                | (ScheduledTransfusion.client_session_id == clean_sid)
+            )
+        else:
+            stmt = stmt.where(ScheduledTransfusion.user_id == user.user_id)
+    else:
+        stmt = stmt.where(ScheduledTransfusion.client_session_id == clean_sid)
+
+    rows = list(
+        session.scalars(
+            stmt.order_by(
+                ScheduledTransfusion.scheduled_date.asc(),
+                ScheduledTransfusion.created_at.desc(),
+            ).limit(limit)
+        )
+    )
+    items = [_serialize_transfusion_schedule(r) for r in rows]
+    return TransfusionScheduleListResponse(count=len(items), schedules=items)
+
+
+@hemo_router.patch("/schedules/transfusion/{booking_code}/cancel", response_model=TransfusionScheduleItem)
+def cancel_transfusion_schedule(
+    booking_code: str,
+    session: Annotated[Session, Depends(get_session)],
+    client_session_id: Optional[str] = Query(default=None, min_length=8, max_length=80),
+    auth_header: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security_scheme)] = None,
+):
+    """Cancel a saved transfusion schedule durably in the SQL database (with ownership check)."""
+    user = _resolve_optional_user(auth_header)
+    clean_sid = client_session_id.strip() if client_session_id else None
+    if not user and not clean_sid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or matching client_session_id required to cancel a schedule.",
+        )
+
+    row = session.scalar(
+        select(ScheduledTransfusion)
+        .where(ScheduledTransfusion.booking_code == booking_code.strip().upper())
+        .with_for_update()
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule booking not found.")
+
+    is_privileged = bool(user and normalize_role(user.role) in {"ADMIN", "ICU_HOSPITAL", "BLOOD_BANK"})
+    owns_by_user = bool(user and row.user_id and row.user_id == user.user_id)
+    owns_by_session = bool(clean_sid and row.client_session_id and row.client_session_id == clean_sid)
+    if not (is_privileged or owns_by_user or owns_by_session):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to cancel this schedule.")
+
+    if row.status == "cancelled":
+        return _serialize_transfusion_schedule(row)
+
+    try:
+        row.status = "cancelled"
+        audit(
+            session,
+            "CANCEL_TRANSFUSION_SCHEDULE",
+            "scheduled_transfusion",
+            row.id,
+            f"Cancelled booking {row.booking_code}",
+            user_id=user.user_id if user else clean_sid,
+        )
+        session.commit()
+        session.refresh(row)
+        return _serialize_transfusion_schedule(row)
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Database error cancelling ScheduledTransfusion")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not cancel schedule in the database. Please try again.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------
@@ -3663,6 +4197,20 @@ def list_icu_requests(
             ),
         ]
 
+    # Single grouped query for persisted active donor pledge counts per request
+    req_ids = [r.id for r in db_requests]
+    pledge_counts: Dict[str, int] = {}
+    if req_ids:
+        rows = session.execute(
+            select(DonorPledge.request_id, func.count(DonorPledge.id))
+            .where(
+                DonorPledge.request_id.in_(req_ids),
+                DonorPledge.status.in_(["pledged", "arrived", "completed"]),
+            )
+            .group_by(DonorPledge.request_id)
+        ).all()
+        pledge_counts = {rid: int(cnt) for rid, cnt in rows}
+
     # Map database requests to ICU Hospital View
     return [
         ICUHospitalBloodRequest(
@@ -3676,6 +4224,7 @@ def list_icu_requests(
             eta_minutes=9 if r.urgency.lower() == "critical" else 24 if r.urgency.lower() in ["urgent", "high"] else 60,
             component=r.component or "PRBC",
             icu_id=r.hospital_id or "icu-rggh",
+            pledged_count=pledge_counts.get(r.id, 0),
         )
         for r in db_requests
     ]
@@ -3830,6 +4379,24 @@ def verify_delivery_otp(
         released_stock_id = db_lock.stock_id
         released_lock_id = db_lock.lock_id
         session.delete(db_lock)
+
+        # Atomically finalize any matching DeliveryRecord(s) for this stock unit
+        matching_deliv = list(
+            session.scalars(
+                select(DeliveryRecord).where(
+                    DeliveryRecord.stock_id == released_stock_id,
+                    DeliveryRecord.status != "DELIVERED",
+                )
+            )
+        )
+        now = utc_now()
+        for drec in matching_deliv:
+            drec.status = "DELIVERED"
+            drec.proof_of_handover_status = "VERIFIED"
+            drec.delivered_at = now
+            if drec.arrival_timestamp is None:
+                drec.arrival_timestamp = now
+
         audit(
             session,
             "VERIFY_HANDSHAKE_OTP",
@@ -3844,7 +4411,65 @@ def verify_delivery_otp(
             detail="Handshake verified successfully. Cold-chain custody released to ICU staff.",
         )
 
-    # Fallback check for seeded/deterministic lock IDs (never allows universal bypass)
+    # If no StockLock matched, check persistent DeliveryRecord directly (fast-create & seeded dispatches)
+    db_deliv = None
+    if body.lock_id:
+        db_deliv = session.scalar(
+            select(DeliveryRecord).where(DeliveryRecord.id == body.lock_id).with_for_update()
+        )
+    if not db_deliv and body.stock_id:
+        db_deliv = session.scalar(
+            select(DeliveryRecord)
+            .where(
+                DeliveryRecord.stock_id == body.stock_id,
+                DeliveryRecord.status != "CANCELLED",
+            )
+            .order_by(DeliveryRecord.created_at.desc())
+            .with_for_update()
+        )
+    if db_deliv:
+        if db_deliv.status == "DELIVERED":
+            return VerifyOtpResponse(
+                status="VERIFIED",
+                detail="Handshake already verified and persisted for this dispatch.",
+            )
+        if db_deliv.failed_otp_attempts >= MAX_HANDSHAKE_OTP_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many incorrect handshake PIN attempts. Dispatch handshake temporarily frozen.",
+                headers={"Retry-After": "60"},
+            )
+        candidate_hash = _hash_dispatch_otp(db_deliv.id, submitted)
+        if not db_deliv.delivery_otp_hash or not hmac.compare_digest(candidate_hash, db_deliv.delivery_otp_hash):
+            db_deliv.failed_otp_attempts += 1
+            session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid OTP code. Verification failed.",
+            )
+        now = utc_now()
+        db_deliv.status = "DELIVERED"
+        db_deliv.proof_of_handover_status = "VERIFIED"
+        db_deliv.delivered_at = now
+        db_deliv.updated_at = now
+        if db_deliv.arrival_timestamp is None:
+            db_deliv.arrival_timestamp = now
+        audit(
+            session,
+            "VERIFY_HANDSHAKE_OTP",
+            "delivery_record",
+            db_deliv.id,
+            f"Handshake verified for dispatch {db_deliv.id} (stock {db_deliv.stock_id})",
+        )
+        session.commit()
+        if body.stock_id in HEMO_LOCKS:
+            HEMO_LOCKS.pop(body.stock_id, None)
+        return VerifyOtpResponse(
+            status="VERIFIED",
+            detail="Handshake verified successfully. Dispatch marked DELIVERED and custody released.",
+        )
+
+    # Fallback check for legacy deterministic lock IDs outside DB rows (never allows universal bypass)
     expected_pin = None
     if body.lock_id:
         expected_pin = otp_for_lock(body.lock_id)
@@ -3958,174 +4583,854 @@ def cusum_anomaly_detector(
     })
 
 
+# ---------------------------------------------------------------------
+# Durable SQL-Backed Courier Dispatch Management (replaces HEMO_DISPATCHES)
+# ---------------------------------------------------------------------
+
+ALLOWED_DISPATCH_STATUSES = frozenset({
+    "ASSIGNED",
+    "ACCEPTED",
+    "PICKED_UP",
+    "IN_TRANSIT",
+    "ARRIVED",
+    "DELIVERED",
+    "EXCEPTION",
+    "CANCELLED",
+})
+
+DISPATCH_TRANSITIONS: Dict[str, set[str]] = {
+    "ASSIGNED": {"ASSIGNED", "ACCEPTED", "PICKED_UP", "IN_TRANSIT", "ARRIVED", "EXCEPTION", "CANCELLED"},
+    "ACCEPTED": {"ACCEPTED", "PICKED_UP", "IN_TRANSIT", "ARRIVED", "EXCEPTION", "CANCELLED"},
+    "PICKED_UP": {"PICKED_UP", "IN_TRANSIT", "ARRIVED", "DELIVERED", "EXCEPTION", "CANCELLED"},
+    "IN_TRANSIT": {"IN_TRANSIT", "ARRIVED", "DELIVERED", "EXCEPTION", "CANCELLED"},
+    "ARRIVED": {"ARRIVED", "DELIVERED", "EXCEPTION", "CANCELLED"},
+    "EXCEPTION": {"EXCEPTION", "IN_TRANSIT", "ARRIVED", "CANCELLED"},
+    "DELIVERED": {"DELIVERED"},
+    "CANCELLED": {"CANCELLED"},
+}
+
+
+def _hash_dispatch_otp(dispatch_id: str, otp: str) -> str:
+    secret = get_otp_hmac_secret()
+    return hmac.new(secret, f"dispatch:{dispatch_id}:{otp.strip()}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _is_courier_owner(record: DeliveryRecord, user: UserPayload) -> bool:
+    if normalize_role(user.role) == "ADMIN":
+        return True
+    if record.courier_id == user.user_id:
+        return True
+    # Dev/demo-only compatibility for static token DLVR-8821 / rider-42
+    if demo_tokens_enabled() and user.user_id in {"rider-42", "DLVR-8821"} and record.courier_id in {"rider-42", "DLVR-8821"}:
+        return True
+    return False
+
+
+def _ensure_seed_dispatches_in_db(session: Session) -> None:
+    """Seed baseline demo dispatches into SQL `delivery_records` if empty outside production."""
+    if not demo_tokens_enabled():
+        return
+    existing = session.scalar(select(DeliveryRecord.id).where(DeliveryRecord.id == "DSP-8821-01"))
+    if existing is not None:
+        return
+    now = utc_now()
+    seeds = [
+        {
+            "id": "DSP-8821-01",
+            "dispatch_code": "DSP-8821-01",
+            "courier_id": "DLVR-8821",
+            "courier_name": "Swift Rider #42",
+            "source_facility_id": "bank-ima",
+            "pickup_name": "Red Cross Blood Centre Chennai",
+            "destination_facility_id": "icu-rggh",
+            "destination_name": "Rajiv Gandhi Government General Hospital (MMC)",
+            "blood_group": "A-",
+            "component": "Whole Blood",
+            "units": 1,
+            "stock_id": "s6",
+            "status": "IN_TRANSIT",
+            "cold_chain_temp": 3.8,
+            "pickup_otp": "5192",
+            "delivery_otp": "8492",
+        },
+        {
+            "id": "DSP-8821-02",
+            "dispatch_code": "DSP-8821-02",
+            "courier_id": "DLVR-8821",
+            "courier_name": "Swift Rider #42",
+            "source_facility_id": "bank-ima",
+            "pickup_name": "Red Cross Blood Centre Chennai",
+            "destination_facility_id": "icu-apollo",
+            "destination_name": "Apollo Hospital, Greams Road",
+            "blood_group": "O-",
+            "component": "PRBC",
+            "units": 1,
+            "stock_id": "s1",
+            "status": "IN_TRANSIT",
+            "cold_chain_temp": 4.1,
+            "pickup_otp": "2044",
+            "delivery_otp": "3702",
+        },
+    ]
+    for s in seeds:
+        if session.get(DeliveryRecord, s["id"]) is None:
+            session.add(
+                DeliveryRecord(
+                    id=s["id"],
+                    dispatch_code=s["dispatch_code"],
+                    courier_id=s["courier_id"],
+                    courier_name=s["courier_name"],
+                    source_facility_id=s["source_facility_id"],
+                    pickup_name=s["pickup_name"],
+                    destination_facility_id=s["destination_facility_id"],
+                    destination_name=s["destination_name"],
+                    blood_group=s["blood_group"],
+                    component=s["component"],
+                    units=s["units"],
+                    stock_id=s["stock_id"],
+                    status=s["status"],
+                    cold_chain_temp=s["cold_chain_temp"],
+                    cusum_score=0.0,
+                    cold_chain_alert=False,
+                    pickup_otp=s["pickup_otp"] if not is_production_mode() else None,
+                    delivery_otp=s["delivery_otp"] if not is_production_mode() else None,
+                    pickup_otp_hash=_hash_dispatch_otp(s["id"], s["pickup_otp"]),
+                    delivery_otp_hash=_hash_dispatch_otp(s["id"], s["delivery_otp"]),
+                    dispatch_timestamp=now,
+                    synthetic=True,
+                )
+            )
+            session.flush()
+            session.add(
+                DeliveryTelemetry(
+                    id=f"tel-{uuid4().hex[:10]}",
+                    delivery_id=s["id"],
+                    temperature_c=s["cold_chain_temp"],
+                    cusum_score=0.0,
+                    is_anomaly=False,
+                    recorded_at=now,
+                )
+            )
+    session.commit()
+
+
+def _telemetry_readings_for(session: Session, delivery_id: str, fallback_temp: float) -> List[float]:
+    rows = list(
+        session.scalars(
+            select(DeliveryTelemetry.temperature_c)
+            .where(DeliveryTelemetry.delivery_id == delivery_id)
+            .order_by(DeliveryTelemetry.recorded_at.asc(), DeliveryTelemetry.id.asc())
+        )
+    )
+    if rows:
+        return [float(r) for r in rows]
+    return [float(fallback_temp)]
+
+
+def _serialize_delivery_record(session: Session, rec: DeliveryRecord) -> DispatchDeliveryItem:
+    readings = _telemetry_readings_for(session, rec.id, float(rec.cold_chain_temp or 3.8))
+    cusum_res = cusum_anomaly_detector(readings)
+    return DispatchDeliveryItem(
+        dispatch_id=rec.id,
+        courier_id=rec.courier_id,
+        pickup_otp=rec.pickup_otp or "****",
+        delivery_otp=rec.delivery_otp or "****",
+        cold_chain_temp=float(rec.cold_chain_temp or readings[-1]),
+        stock_id=rec.stock_id,
+        bank_id=rec.source_facility_id,
+        icu_id=rec.destination_facility_id,
+        blood_group=rec.blood_group,
+        component_type=rec.component,
+        status=(rec.status or "IN_TRANSIT").upper(),
+        locked_until=int((rec.created_at + timedelta(minutes=15)).timestamp() * 1000) if rec.created_at else None,
+        cold_chain_alert=bool(cusum_res["cold_chain_alert"]),
+        cusum_score=float(cusum_res["s_t"]),
+        temperature_readings=readings,
+        pickup_name=rec.pickup_name,
+        destination_name=rec.destination_name,
+        units=rec.units,
+        persisted=True,
+        created_at=rec.created_at,
+    )
+
+
 @hemo_router.get("/dispatches", response_model=List[DispatchDeliveryItem])
 def list_courier_dispatches(
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_courier)],
+    include_delivered: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
 ):
     """
-    Lists dispatches matching Courier View schema:
-    dispatch_id, courier_id, pickup_otp, delivery_otp, cold_chain_temp (within 2.0°C - 6.0°C).
-    Populates CUSUM cold_chain_alert.
+    Lists persistent SQL-backed courier dispatches from `delivery_records`
+    with live CUSUM cold_chain_alert computed from persisted `delivery_telemetry`.
     """
-    for item in HEMO_DISPATCHES.values():
-        readings = item.get("temperature_readings", [float(item.get("cold_chain_temp", 3.8))])
-        res = cusum_anomaly_detector(readings)
-        item["cold_chain_alert"] = res["cold_chain_alert"]
-        item["cusum_score"] = res["s_t"]
-    return [DispatchDeliveryItem(**item) for item in HEMO_DISPATCHES.values()]
+    _ensure_seed_dispatches_in_db(session)
+    stmt = select(DeliveryRecord).order_by(DeliveryRecord.created_at.desc()).limit(limit)
+    if not include_delivered:
+        stmt = stmt.where(DeliveryRecord.status != "CANCELLED")
+    if normalize_role(user.role) != "ADMIN":
+        if demo_tokens_enabled() and user.user_id in {"rider-42", "DLVR-8821"}:
+            stmt = stmt.where(DeliveryRecord.courier_id.in_(["rider-42", "DLVR-8821"]))
+        else:
+            stmt = stmt.where(DeliveryRecord.courier_id == user.user_id)
+    records = list(session.scalars(stmt))
+    return [_serialize_delivery_record(session, rec) for rec in records]
 
 
 @hemo_router.get("/dispatches/{dispatch_id}", response_model=DispatchDeliveryItem)
 def get_courier_dispatch(
     dispatch_id: str,
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_courier)],
 ):
-    """Get single dispatch details with CUSUM cold_chain_alert."""
-    if dispatch_id not in HEMO_DISPATCHES:
-        raise HTTPException(status_code=404, detail="Dispatch not found")
-    item = HEMO_DISPATCHES[dispatch_id]
-    readings = item.get("temperature_readings", [float(item.get("cold_chain_temp", 3.8))])
-    res = cusum_anomaly_detector(readings)
-    item["cold_chain_alert"] = res["cold_chain_alert"]
-    item["cusum_score"] = res["s_t"]
-    return DispatchDeliveryItem(**item)
+    """Get a single persistent dispatch record with full telemetry & CUSUM alert."""
+    _ensure_seed_dispatches_in_db(session)
+    rec = session.get(DeliveryRecord, dispatch_id)
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dispatch '{dispatch_id}' not found.")
+    if not _is_courier_owner(rec, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access this dispatch.")
+    return _serialize_delivery_record(session, rec)
 
 
-@hemo_router.post("/dispatches/fast-create", response_model=DispatchDeliveryItem)
+@hemo_router.post(
+    "/dispatches/fast-create",
+    response_model=DispatchDeliveryItem,
+    status_code=status.HTTP_201_CREATED,
+)
 def create_fast_dispatch(
-    body: Dict[str, Any],
+    body: DispatchFastCreateRequest,
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_courier)],
 ):
-    """
-    Instantly spin up an urgent courier dispatch for the driver portal.
-    """
+    """Create and permanently persist a new courier dispatch + initial telemetry row in SQL."""
     dispatch_id = f"DSP-{uuid4().hex[:6].upper()}"
-    blood_group = body.get("blood_group", "O-")
-    component = body.get("component_type", "PRBC")
-    bank_id = body.get("bank_id", "bank-ima")
-    icu_id = body.get("icu_id", "icu-elite")
-    stock_id = body.get("stock_id", f"s-{uuid4().hex[:4]}")
-    lock_id = body.get("lock_id", f"LCK-{uuid4().hex[:4].upper()}")
-    otp = otp_for_lock(lock_id)
-    initial_temp = float(body.get("cold_chain_temp", 3.8))
+    blood_group = (body.blood_group or "O-").strip().upper()
+    if blood_group not in BLOOD_GROUPS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported blood_group '{body.blood_group}'.",
+        )
+    component = (body.component_type or "PRBC").strip()
+    bank_id = (body.bank_id or "bank-ima").strip()
+    icu_id = (body.icu_id or "icu-rggh").strip()
+    stock_id = (body.stock_id or f"s-{uuid4().hex[:6]}").strip()
+    lock_id = (body.lock_id or f"LCK-{uuid4().hex[:4].upper()}").strip()
 
-    item = {
-        "dispatch_id": dispatch_id,
-        "courier_id": "DLVR-8821",
-        "pickup_otp": "4912",
-        "delivery_otp": otp,
-        "cold_chain_temp": initial_temp,
-        "temperature_readings": [initial_temp],
-        "cold_chain_alert": False,
-        "cusum_score": 0.0,
-        "stock_id": stock_id,
-        "bank_id": bank_id,
-        "icu_id": icu_id,
-        "blood_group": blood_group,
-        "component_type": component,
-        "status": "IN_TRANSIT",
-        "locked_until": int((datetime.now(timezone.utc) + timedelta(minutes=15)).timestamp() * 1000),
-    }
-    detector_res = cusum_anomaly_detector(item["temperature_readings"])
-    item["cold_chain_alert"] = detector_res["cold_chain_alert"]
-    item["cusum_score"] = detector_res["s_t"]
+    pickup_pin = str(secrets.randbelow(9000) + 1000)
+    delivery_pin = otp_for_lock(lock_id)
+    initial_temp = float(body.cold_chain_temp)
 
-    HEMO_DISPATCHES[dispatch_id] = item
-    return DispatchDeliveryItem(**item)
+    # Resolve names safely
+    bank_row = session.get(BloodBank, bank_id)
+    pickup_name = bank_row.name if bank_row else "Red Cross Blood Centre Chennai"
+    hosp_row = session.get(Hospital, icu_id)
+    dest_name = hosp_row.name if hosp_row else CHENNAI_HOSPITAL_NAME_MAP.get(icu_id, icu_id)
+
+    # Validate optional request_id FK before linking
+    linked_req_id = None
+    if body.request_id and session.get(BloodRequest, body.request_id) is not None:
+        linked_req_id = body.request_id
+
+    cusum_res = cusum_anomaly_detector([initial_temp])
+    now = utc_now()
+
+    try:
+        rec = DeliveryRecord(
+            id=dispatch_id,
+            dispatch_code=dispatch_id,
+            request_id=linked_req_id,
+            courier_id=user.user_id,
+            courier_name=user.label or user.user_id,
+            source_facility_id=bank_id,
+            pickup_name=pickup_name,
+            destination_facility_id=icu_id,
+            destination_name=dest_name,
+            blood_group=blood_group,
+            component=component,
+            units=body.units,
+            stock_id=stock_id,
+            status="ASSIGNED",
+            cold_chain_temp=initial_temp,
+            cusum_score=float(cusum_res["s_t"]),
+            cold_chain_alert=bool(cusum_res["cold_chain_alert"]),
+            pickup_otp=pickup_pin if not is_production_mode() else None,
+            delivery_otp=delivery_pin if not is_production_mode() else None,
+            pickup_otp_hash=_hash_dispatch_otp(dispatch_id, pickup_pin),
+            delivery_otp_hash=_hash_dispatch_otp(dispatch_id, delivery_pin),
+            created_at=now,
+            updated_at=now,
+            synthetic=False,
+            data_source="LIVE_DISPATCH",
+        )
+        session.add(rec)
+        session.flush()
+        session.add(
+            DeliveryTelemetry(
+                id=f"tel-{uuid4().hex[:10]}",
+                delivery_id=dispatch_id,
+                temperature_c=initial_temp,
+                cusum_score=float(cusum_res["s_t"]),
+                is_anomaly=bool(cusum_res["cold_chain_alert"]),
+                recorded_at=now,
+            )
+        )
+        audit(
+            session,
+            "CREATE_DISPATCH",
+            "delivery_record",
+            dispatch_id,
+            f"Created dispatch {dispatch_id} ({body.units}u {blood_group} {component}) -> {dest_name}",
+            user_id=user.user_id,
+        )
+        session.commit()
+        session.refresh(rec)
+        return _serialize_delivery_record(session, rec)
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Database error creating DeliveryRecord")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not create dispatch record in the database. Please try again.",
+        ) from exc
 
 
 @hemo_router.patch("/dispatches/{dispatch_id}/status")
 def update_dispatch_status(
     dispatch_id: str,
-    body: Dict[str, Any],
+    body: DispatchStatusUpdateRequest,
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_courier)],
 ):
     """
-    Update dispatch status: ACCEPTED, PICKED_UP, IN_TRANSIT, ARRIVED, DELIVERED.
-    Runs CUSUM anomaly detector on simulated temperature readings and returns optional cold_chain_alert.
+    Persist dispatch status transitions and cold-chain temperature telemetry in SQL.
+    - Returns 404 for unknown dispatch IDs (never fabricates fake records).
+    - Enforces courier ownership (403) and valid status transitions (409).
+    - Runs CUSUM anomaly detector across the full persisted telemetry stream.
     """
-    if dispatch_id not in HEMO_DISPATCHES:
-        HEMO_DISPATCHES[dispatch_id] = {
-            "dispatch_id": dispatch_id,
-            "courier_id": "DLVR-8821",
-            "pickup_otp": "4912",
-            "delivery_otp": "8492",
-            "cold_chain_temp": 3.8,
-            "temperature_readings": [3.8],
-            "cold_chain_alert": False,
-            "cusum_score": 0.0,
-            "status": body.get("status", "IN_TRANSIT"),
-        }
-    item = HEMO_DISPATCHES[dispatch_id]
-    new_status = body.get("status", item.get("status", "IN_TRANSIT"))
-    item["status"] = new_status
+    _ensure_seed_dispatches_in_db(session)
+    rec = session.scalar(
+        select(DeliveryRecord).where(DeliveryRecord.id == dispatch_id).with_for_update()
+    )
+    if not rec:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Dispatch '{dispatch_id}' not found.",
+        )
+    if not _is_courier_owner(rec, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to update this dispatch.",
+        )
 
-    # Simulated temperature reading updates
-    if "temperature_readings" in body:
-        readings_in = body["temperature_readings"]
-        if isinstance(readings_in, list):
-            item.setdefault("temperature_readings", []).extend([float(r) for r in readings_in])
+    current_status = (rec.status or "ASSIGNED").upper()
+    new_status = body.status.strip().upper() if body.status else current_status
+    if new_status not in ALLOWED_DISPATCH_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid dispatch status '{body.status}'. Allowed: {sorted(ALLOWED_DISPATCH_STATUSES)}.",
+        )
+
+    allowed_next = DISPATCH_TRANSITIONS.get(current_status, set())
+    if allowed_next and new_status not in allowed_next:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Invalid status transition from '{current_status}' to '{new_status}'.",
+        )
+
+    incoming_temps: List[float] = []
+    if body.temperature_readings is not None:
+        if isinstance(body.temperature_readings, list):
+            incoming_temps = [float(t) for t in body.temperature_readings]
         else:
-            item.setdefault("temperature_readings", []).append(float(readings_in))
-        if readings_in:
-            item["cold_chain_temp"] = float(item["temperature_readings"][-1])
-    elif "cold_chain_temp" in body:
-        new_temp = float(body["cold_chain_temp"])
-        item["cold_chain_temp"] = new_temp
-        item.setdefault("temperature_readings", []).append(new_temp)
+            incoming_temps = [float(body.temperature_readings)]
+        for t in incoming_temps:
+            if t < -30.0 or t > 50.0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Temperature reading {t}°C is out of realistic bounds (-30°C to 50°C).",
+                )
+    elif body.cold_chain_temp is not None:
+        incoming_temps = [float(body.cold_chain_temp)]
 
-    # Ensure temperature_readings has history
-    if "temperature_readings" not in item or not item["temperature_readings"]:
-        item["temperature_readings"] = [float(item.get("cold_chain_temp", 3.8))]
+    now = utc_now()
+    try:
+        rec.status = new_status
+        rec.updated_at = now
+        if body.exception_notes is not None:
+            rec.exception_notes = body.exception_notes
+        if new_status == "PICKED_UP" and rec.picked_up_at is None:
+            rec.picked_up_at = now
+        elif new_status == "IN_TRANSIT" and rec.dispatch_timestamp is None:
+            rec.dispatch_timestamp = now
+        elif new_status == "ARRIVED" and rec.arrival_timestamp is None:
+            rec.arrival_timestamp = now
+        elif new_status == "DELIVERED":
+            rec.delivered_at = now
+            rec.proof_of_handover_status = rec.proof_of_handover_status or "CONFIRMED"
 
-    # Run CUSUM anomaly detector on simulated temperature readings
-    detector_res = cusum_anomaly_detector(item["temperature_readings"])
-    alert = detector_res["cold_chain_alert"]
-    item["cold_chain_alert"] = alert
-    item["cusum_score"] = detector_res["s_t"]
-    current_temp = float(item.get("cold_chain_temp", item["temperature_readings"][-1]))
+        # Append persisted telemetry readings and recompute CUSUM over full history
+        existing_temps = _telemetry_readings_for(session, rec.id, float(rec.cold_chain_temp or 3.8))
+        combined = existing_temps + incoming_temps
+        detector_res = cusum_anomaly_detector(combined)
 
-    return {
-        "dispatch_id": dispatch_id,
-        "status": new_status,
-        "ok": True,
-        "cold_chain_alert": alert,
-        "cold_chain_temp": current_temp,
-        "cusum_score": detector_res["s_t"],
-    }
+        for idx, t in enumerate(incoming_temps):
+            session.add(
+                DeliveryTelemetry(
+                    id=f"tel-{uuid4().hex[:10]}",
+                    delivery_id=rec.id,
+                    temperature_c=t,
+                    speed_kmh=body.speed_kmh,
+                    latitude=body.latitude,
+                    longitude=body.longitude,
+                    cusum_score=float(detector_res["s_t"]),
+                    is_anomaly=bool(detector_res["cold_chain_alert"]),
+                    recorded_at=now + timedelta(microseconds=idx),
+                )
+            )
+
+        if incoming_temps:
+            rec.cold_chain_temp = incoming_temps[-1]
+        rec.cusum_score = float(detector_res["s_t"])
+        rec.cold_chain_alert = bool(detector_res["cold_chain_alert"])
+
+        audit(
+            session,
+            "UPDATE_DISPATCH_STATUS",
+            "delivery_record",
+            rec.id,
+            f"status {current_status}->{new_status}, temp={rec.cold_chain_temp}°C, cusum={rec.cusum_score}, alert={rec.cold_chain_alert}",
+            user_id=user.user_id,
+        )
+        session.commit()
+
+        return {
+            "dispatch_id": rec.id,
+            "status": new_status,
+            "ok": True,
+            "cold_chain_alert": bool(rec.cold_chain_alert),
+            "cold_chain_temp": float(rec.cold_chain_temp),
+            "cusum_score": float(rec.cusum_score),
+            "readings_count": len(combined),
+            "persisted": True,
+        }
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Database error updating dispatch status")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not update dispatch status in the database. Please try again.",
+        ) from exc
 
 
 @hemo_router.get("/dispatches/{dispatch_id}/status")
 def get_dispatch_status(
     dispatch_id: str,
+    session: Annotated[Session, Depends(get_session)],
     user: Annotated[UserPayload, Depends(require_courier)],
 ):
-    """
-    Get dispatch courier status including CUSUM cold-chain anomaly alert.
-    """
-    if dispatch_id not in HEMO_DISPATCHES:
-        raise HTTPException(status_code=404, detail="Dispatch not found")
-    item = HEMO_DISPATCHES[dispatch_id]
-    readings = item.get("temperature_readings", [float(item.get("cold_chain_temp", 3.8))])
+    """Get persisted dispatch status, latest temperature, full reading history, and CUSUM alert."""
+    _ensure_seed_dispatches_in_db(session)
+    rec = session.get(DeliveryRecord, dispatch_id)
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dispatch '{dispatch_id}' not found.")
+    if not _is_courier_owner(rec, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access this dispatch.")
+    readings = _telemetry_readings_for(session, rec.id, float(rec.cold_chain_temp or 3.8))
     detector_res = cusum_anomaly_detector(readings)
-    alert = detector_res["cold_chain_alert"]
-    item["cold_chain_alert"] = alert
-    item["cusum_score"] = detector_res["s_t"]
 
     return {
-        "dispatch_id": dispatch_id,
-        "status": item.get("status", "IN_TRANSIT"),
+        "dispatch_id": rec.id,
+        "status": (rec.status or "IN_TRANSIT").upper(),
         "ok": True,
-        "cold_chain_alert": alert,
-        "cold_chain_temp": float(item.get("cold_chain_temp", readings[-1])),
-        "cusum_score": detector_res["s_t"],
+        "cold_chain_alert": bool(detector_res["cold_chain_alert"]),
+        "cold_chain_temp": float(rec.cold_chain_temp or readings[-1]),
+        "cusum_score": float(detector_res["s_t"]),
+        "temperature_readings": readings,
+        "readings_count": len(readings),
+        "persisted": True,
     }
 
 
 
 # ---------------------------------------------------------------------
-# 5. Donor Management (Donor View & Anti-Fatigue Rules)
+# 5. Donor Management (Donor View, Durable Pledges & Anti-Fatigue Rules)
 # ---------------------------------------------------------------------
+
+def _resolve_authenticated_donor(
+    session: Session,
+    user: UserPayload,
+    allow_missing: bool = False,
+) -> Optional[Donor]:
+    """
+    Resolve the authenticated caller strictly to their persisted Donor row.
+    Never trusts a client-supplied donor_id.
+    """
+    db_user = session.get(User, user.user_id)
+    if db_user:
+        if db_user.entity_id:
+            donor = session.get(Donor, db_user.entity_id)
+            if donor:
+                return donor
+        if db_user.email:
+            donor = session.scalar(
+                select(Donor).where(func.lower(Donor.email) == db_user.email.lower())
+            )
+            if donor:
+                return donor
+
+    # Direct ID lookup
+    donor = session.get(Donor, user.user_id)
+    if donor:
+        return donor
+
+    # Dev/demo-only fallback mapping for static demo token DONOR-1108 ("donor-aarav")
+    if demo_tokens_enabled() and user.user_id == "donor-aarav":
+        donor = session.scalar(select(Donor).where(func.lower(Donor.email) == "donor.aarav@gmail.com"))
+        if not donor:
+            donor = session.scalar(select(Donor).where(Donor.donor_code == "DONOR-1108"))
+        if not donor:
+            donor = session.scalar(select(Donor).order_by(Donor.id.asc()))
+        if donor:
+            return donor
+
+    if allow_missing:
+        return None
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="No persisted donor profile is linked to this account.",
+    )
+
+
+def _donor_to_me_response(donor: Donor) -> DonorProfileMeResponse:
+    today = date.today()
+    last_days = (today - donor.last_donation_date).days if donor.last_donation_date else 104
+    cooldown_active = last_days < 90
+    return DonorProfileMeResponse(
+        donor_id=donor.id,
+        donor_code=donor.donor_code,
+        name=donor.name,
+        blood_group=donor.blood_group,
+        email=donor.email,
+        latitude=float(donor.latitude),
+        longitude=float(donor.longitude),
+        last_donation_date=donor.last_donation_date.isoformat() if donor.last_donation_date else None,
+        last_donated_days=last_days,
+        cooldown_active=cooldown_active,
+        eligible=bool(donor.eligible) and not cooldown_active,
+        donation_count=int(donor.donation_count or 0),
+        phone_verified=bool(donor.phone_verified),
+    )
+
+
+def _serialize_pledge(
+    pledge: DonorPledge,
+    donor: Donor,
+    total_pledged_count: int = 0,
+) -> DonorPledgeItem:
+    return DonorPledgeItem(
+        id=pledge.id,
+        request_id=pledge.request_id,
+        donor_id=pledge.donor_id,
+        donor_name=donor.name,
+        donor_blood_group=donor.blood_group,
+        status=pledge.status,
+        response_note=pledge.response_note,
+        eta_minutes=pledge.eta_minutes,
+        pledged_at=pledge.pledged_at,
+        updated_at=pledge.updated_at,
+        total_pledged_count=total_pledged_count,
+        persisted=True,
+    )
+
+
+@hemo_router.get("/donors/me", response_model=DonorProfileMeResponse)
+def get_my_donor_profile(
+    session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_donor)],
+):
+    """Return the authenticated donor's real persisted profile and eligibility status."""
+    donor = _resolve_authenticated_donor(session, user)
+    return _donor_to_me_response(donor)
+
+
+@hemo_router.get("/requests/donor-feed", response_model=DonorFeedResponse)
+def get_donor_request_feed(
+    session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_donor)],
+    limit: int = Query(default=25, ge=1, le=100),
+):
+    """
+    Donor-facing feed of active BloodRequests straight from the database.
+    - Returns real persisted pledge status (`my_pledge`) and aggregate `pledged_count`.
+    - Strips patient PII (`patient_identifier` never returned).
+    - Prioritizes compatible, critical, and nearby requests.
+    """
+    donor = _resolve_authenticated_donor(session, user)
+    donor_me = _donor_to_me_response(donor)
+
+    db_requests = list(
+        session.scalars(
+            select(BloodRequest)
+            .where(BloodRequest.status.in_(["pending", "matched"]))
+            .order_by(BloodRequest.created_at.desc())
+            .limit(limit)
+        )
+    )
+    req_ids = [r.id for r in db_requests]
+
+    pledge_counts: Dict[str, int] = {}
+    my_pledges: Dict[str, DonorPledge] = {}
+    if req_ids:
+        cnt_rows = session.execute(
+            select(DonorPledge.request_id, func.count(DonorPledge.id))
+            .where(
+                DonorPledge.request_id.in_(req_ids),
+                DonorPledge.status.in_(["pledged", "arrived", "completed"]),
+            )
+            .group_by(DonorPledge.request_id)
+        ).all()
+        pledge_counts = {rid: int(cnt) for rid, cnt in cnt_rows}
+
+        own_rows = list(
+            session.scalars(
+                select(DonorPledge).where(
+                    DonorPledge.donor_id == donor.id,
+                    DonorPledge.request_id.in_(req_ids),
+                )
+            )
+        )
+        my_pledges = {p.request_id: p for p in own_rows}
+
+    items: List[DonorFeedRequestItem] = []
+    for r in db_requests:
+        dist = round(
+            haversine_km(donor.latitude, donor.longitude, r.hospital_latitude, r.hospital_longitude),
+            2,
+        )
+        comp_groups = compatible_groups(r.patient_blood_group, r.component)
+        is_compatible = donor.blood_group in comp_groups
+        cnt = pledge_counts.get(r.id, 0)
+        own = my_pledges.get(r.id)
+        items.append(
+            DonorFeedRequestItem(
+                id=r.id,
+                request_code=r.request_code,
+                hospital_id=r.hospital_id,
+                hospital_name=r.hospital_name,
+                blood_group=r.patient_blood_group,
+                component=r.component or "PRBC",
+                units_required=r.units_required,
+                urgency=r.urgency.upper(),
+                status=r.status.upper(),
+                distance_km=dist,
+                compatible=is_compatible,
+                pledged_count=cnt,
+                my_pledge=_serialize_pledge(own, donor, total_pledged_count=cnt) if own else None,
+                created_at=r.created_at,
+            )
+        )
+
+    # Sort: compatible first, then critical/urgent/high, then nearest
+    urg_rank = {"CRITICAL": 0, "URGENT": 1, "HIGH": 1, "ROUTINE": 2, "NORMAL": 2}
+    items.sort(key=lambda x: (0 if x.compatible else 1, urg_rank.get(x.urgency, 2), x.distance_km))
+
+    return DonorFeedResponse(donor=donor_me, count=len(items), requests=items)
+
+
+@hemo_router.post(
+    "/requests/{request_id}/pledge",
+    response_model=DonorPledgeItem,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_donor_pledge(
+    request_id: str,
+    body: DonorPledgeRequest,
+    session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_donor)],
+):
+    """
+    Persist a donor's 'I Can Help' pledge (or decline/cancel) directly to `donor_pledges`.
+    - Strictly resolves donor identity from the authenticated session (never client-supplied donor_id).
+    - Prevents duplicate active pledges with SELECT ... FOR UPDATE + UNIQUE(request_id, donor_id).
+    - Enforces 90-day donation cooldown and donor eligibility on 'pledged'.
+    - Syncs matching DonorAlert rows, writes AuditLog, and safely updates LinUCB bandit feedback.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    donor = _resolve_authenticated_donor(session, user)
+    blood_req = session.scalar(
+        select(BloodRequest).where(BloodRequest.id == request_id).with_for_update()
+    )
+    if blood_req is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Blood requirement '{request_id}' not found.",
+        )
+
+    if blood_req.status in {"fulfilled", "cancelled"} and body.status == "pledged":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot pledge: this blood request is already {blood_req.status}.",
+        )
+
+    if body.status == "pledged":
+        donor_info = _donor_to_me_response(donor)
+        if not donor.eligible:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Your donor profile is currently marked ineligible to donate.",
+            )
+        if donor_info.cooldown_active:
+            days_left = 90 - donor_info.last_donated_days
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Donation cooldown active: please wait {days_left} more day(s) before pledging.",
+            )
+
+    existing = session.scalar(
+        select(DonorPledge)
+        .where(
+            DonorPledge.request_id == blood_req.id,
+            DonorPledge.donor_id == donor.id,
+        )
+        .with_for_update()
+    )
+
+    if existing and existing.status == "pledged" and body.status == "pledged":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Duplicate pledge blocked: you have already pledged for this blood requirement.",
+        )
+
+    now = utc_now()
+    persisted_user_id = user.user_id if session.get(User, user.user_id) is not None else None
+    matching_alert = session.scalar(
+        select(DonorAlert).where(
+            DonorAlert.request_id == blood_req.id,
+            DonorAlert.donor_id == donor.id,
+        )
+    )
+
+    try:
+        if existing:
+            existing.status = body.status
+            existing.response_note = body.response_note
+            existing.eta_minutes = body.eta_minutes
+            if body.status == "pledged":
+                existing.pledged_at = now
+            existing.updated_at = now
+            pledge_row = existing
+        else:
+            pledge_row = DonorPledge(
+                id=f"PLG-{uuid4().hex[:8].upper()}",
+                request_id=blood_req.id,
+                donor_id=donor.id,
+                user_id=persisted_user_id,
+                alert_id=matching_alert.id if matching_alert else None,
+                status=body.status,
+                response_note=body.response_note,
+                eta_minutes=body.eta_minutes,
+                pledged_at=now,
+                updated_at=now,
+            )
+            session.add(pledge_row)
+
+        if matching_alert and matching_alert.status != "acknowledged":
+            matching_alert.status = "acknowledged"
+
+        audit(
+            session,
+            f"DONOR_PLEDGE_{body.status.upper()}",
+            "donor_pledge",
+            pledge_row.id,
+            f"Donor {donor.id} ({donor.blood_group}) set pledge={body.status} for request {blood_req.id} ({blood_req.hospital_name})",
+            user_id=user.user_id,
+        )
+        session.commit()
+        session.refresh(pledge_row)
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Duplicate pledge detected by database constraint.",
+        )
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Database error saving DonorPledge")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save donor pledge to the database. Please retry.",
+        ) from exc
+
+    total_pledged = int(
+        session.scalar(
+            select(func.count(DonorPledge.id)).where(
+                DonorPledge.request_id == blood_req.id,
+                DonorPledge.status.in_(["pledged", "arrived", "completed"]),
+            )
+        )
+        or 0
+    )
+
+    # Best-effort ML bandit feedback update (never fails the persisted pledge)
+    if body.status in {"pledged", "declined"}:
+        try:
+            record_feedback(
+                donor_id=donor.id,
+                accepted=(body.status == "pledged"),
+                context={
+                    "distance": round(
+                        haversine_km(donor.latitude, donor.longitude, blood_req.hospital_latitude, blood_req.hospital_longitude),
+                        2,
+                    ),
+                    "blood_group_match": 1.0 if donor.blood_group in compatible_groups(blood_req.patient_blood_group, blood_req.component) else 0.0,
+                },
+            )
+        except Exception:
+            logger.debug("Non-fatal LinUCB feedback update skipped", exc_info=True)
+
+    return _serialize_pledge(pledge_row, donor, total_pledged_count=total_pledged)
+
+
+@hemo_router.get("/requests/{request_id}/pledges", response_model=RequestPledgeListResponse)
+def list_request_pledges(
+    request_id: str,
+    session: Annotated[Session, Depends(get_session)],
+    user: Annotated[UserPayload, Depends(require_hospital)],
+):
+    """Hospital-side view returning real persisted donor pledges for a BloodRequest."""
+    blood_req = session.get(BloodRequest, request_id)
+    if blood_req is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Blood requirement '{request_id}' not found.",
+        )
+
+    rows = session.execute(
+        select(DonorPledge, Donor)
+        .join(Donor, DonorPledge.donor_id == Donor.id)
+        .where(DonorPledge.request_id == request_id)
+        .order_by(DonorPledge.updated_at.desc())
+    ).all()
+
+    pledged_count = sum(1 for p, _ in rows if p.status in {"pledged", "arrived", "completed"})
+    declined_count = sum(1 for p, _ in rows if p.status == "declined")
+    items = [_serialize_pledge(p, d, total_pledged_count=pledged_count) for p, d in rows]
+
+    return RequestPledgeListResponse(
+        request_id=request_id,
+        pledged_count=pledged_count,
+        declined_count=declined_count,
+        pledges=items,
+    )
 
 @hemo_router.get("/donors/management", response_model=List[DonorManagementItem])
 def list_donors_management(

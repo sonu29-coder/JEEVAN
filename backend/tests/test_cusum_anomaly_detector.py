@@ -86,10 +86,12 @@ def test_cusum_decay_recovery():
 def test_courier_status_patch_includes_cold_chain_alert(client):
     """
     Test PATCH /api/dispatches/{dispatch_id}/status includes cold_chain_alert in response.
+    Creates a real dispatch via POST /api/dispatches/fast-create instead of auto-fabricating
+    records on PATCH.
     """
     headers = {"Authorization": "Bearer DLVR-8821"}
-    
-    # 1. Normal status update
+
+    # 1. Normal status update on seeded dispatch
     res = client.patch(
         "/api/dispatches/DSP-8821-01/status",
         json={"status": "IN_TRANSIT", "cold_chain_temp": 3.9},
@@ -102,10 +104,23 @@ def test_courier_status_patch_includes_cold_chain_alert(client):
     assert data["ok"] is True
     assert data["status"] == "IN_TRANSIT"
 
-    # 2. Excursion status update on dedicated dispatch
+    # 2. Excursion status update on a newly created persistent dispatch
+    create_res = client.post(
+        "/api/dispatches/fast-create",
+        json={
+            "blood_group": "O-",
+            "component_type": "PRBC",
+            "bank_id": "bank-ima",
+            "icu_id": "icu-apollo",
+            "cold_chain_temp": 3.8,
+        },
+        headers=headers,
+    )
+    assert create_res.status_code == 201
+    created_id = create_res.json()["dispatch_id"]
     try:
         res_alert = client.patch(
-            "/api/dispatches/DSP-TEST-ALERT/status",
+            f"/api/dispatches/{created_id}/status",
             json={"temperature_readings": [5.5, 6.2, 6.8]},
             headers=headers,
         )
@@ -113,12 +128,18 @@ def test_courier_status_patch_includes_cold_chain_alert(client):
         data_alert = res_alert.json()
         assert data_alert["cold_chain_alert"] is True
         assert data_alert["cusum_score"] > 2.0
+        assert data_alert["persisted"] is True
     finally:
         HEMO_DISPATCHES.pop("DSP-TEST-ALERT", None)
-        if "DSP-8821-01" in HEMO_DISPATCHES:
-            HEMO_DISPATCHES["DSP-8821-01"]["cold_chain_temp"] = 3.8
-            HEMO_DISPATCHES["DSP-8821-01"]["temperature_readings"] = [3.8]
-            HEMO_DISPATCHES["DSP-8821-01"]["cold_chain_alert"] = False
+        from backend.database import SessionLocal
+        from backend.models import DeliveryRecord, DeliveryTelemetry, AuditLog
+        from sqlalchemy import delete
+
+        with SessionLocal() as db:
+            db.execute(delete(DeliveryTelemetry).where(DeliveryTelemetry.delivery_id == created_id))
+            db.execute(delete(DeliveryRecord).where(DeliveryRecord.id == created_id))
+            db.execute(delete(AuditLog).where(AuditLog.entity_id == created_id))
+            db.commit()
 
 
 def test_courier_status_get_includes_cold_chain_alert(client):

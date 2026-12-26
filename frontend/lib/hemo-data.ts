@@ -100,6 +100,7 @@ export interface Emergency {
   units: number
   clinicalReason?: string
   hospitalName?: string
+  pledgedCount?: number
 }
 
 export function seedStock(now: number): StockItem[] {
